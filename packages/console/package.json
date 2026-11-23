@@ -8,10 +8,10 @@
 	},
 	"devDependencies": {
 		"@logtape/logtape": "^2.4.2",
-		"@pandacss/dev": "^2.5.0",
-		"@pandacss/vite": "^2.5.0",
+		"@pandacss/dev": "^2.6.0",
+		"@pandacss/vite": "^2.6.0",
 		"@sveltejs/vite-plugin-svelte": "^7.3.1",
-		"svelte": "^5.57.3",
-		"vite": "^8.3.5"
+		"svelte": "^5.59.1",
+		"vite": "^8.3.8"
 	}
 }
