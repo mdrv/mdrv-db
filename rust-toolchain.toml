@@ -1,0 +1,8 @@
+# Pinned on purpose: turso_core 0.8.x does not compile on rustc >= 1.100
+# (E0308 in index_method/fts/directory.rs, since allocator_api was stabilized).
+# .github/workflows/release.yml pins the same version explicitly and the AUR
+# PKGBUILD reads it from here (@RUST@), so bump all of them together once
+# turso 0.9 stable lands. Keep `channel = "..."` on one line: CI parses it.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]

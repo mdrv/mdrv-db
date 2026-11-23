@@ -18,7 +18,7 @@ first-class, all inspectable offline.
 
 ## Status
 
-Current release: **v0.6.1**. The data port targets turso 0.8 (feature-gated).
+Current release: **v0.6.4**. The data port targets turso 0.8 (feature-gated).
 
 | Piece                                                                      | State                                                                                                       |
 | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
@@ -70,6 +70,15 @@ cargo build --release -p mdrv-db --features turso
 ```
 
 Binary: `target/release/mdrv-db`.
+
+`rust-toolchain.toml` pins the build to Rust 1.99.1 and rustup honours it on a
+git checkout. `turso_core` 0.8.x does not compile on Rust 1.100 or newer (E0308
+in `index_method/fts/directory.rs`), so a source build outside the repo needs
+the pin passed by hand; the AUR package already does this:
+
+```bash
+cargo +1.99.1 install mdrv-db --locked --features turso
+```
 
 ## Shell completion (carapace)
 

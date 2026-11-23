@@ -58,13 +58,21 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Check version sync (tag == crate == packages)
+      - name: Check version + toolchain sync (tag == crate == packages)
         run: |
           V="${GITHUB_REF_NAME#v}"
           grep -q "^version = \"$V\"" Cargo.toml
           grep -q "\"version\": \"$V\"" packages/db/package.json
           grep -q "\"version\": \"$V\"" packages/db-config/package.json
           grep -q "\"version\": \"$V\"" packages/db-events/package.json
+          grep -q "Current release: \*\*v$V\*\*" README.md
+          # the AUR PKGBUILD takes its toolchain pin from rust-toolchain.toml;
+          # it has to equal every dtolnay/rust-toolchain step in this file (only
+          # real `- uses:` lines count, and the pattern cannot match this text)
+          R=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          [ -n "$R" ] || { echo "rust-toolchain.toml: no channel"; exit 1; }
+          P=$(sed -n 's/^[[:space:]]*- uses: dtolnay\/rust-toolchain@\([0-9][0-9.]*\)[[:space:]]*$/\1/p' .github/workflows/release.yml | sort -u)
+          [ "$P" = "$R" ] || { echo "toolchain pins in release.yml [$P] != rust-toolchain.toml [$R]"; exit 1; }
       - uses: oven-sh/setup-bun@v2
       - name: Build console (embedded via include_dir)
         run: |
@@ -270,7 +278,15 @@ jobs:
           curl -fsSL "https://static.crates.io/crates/mdrv-db/mdrv-db-$V.crate" -o /tmp/mdrv-db.crate
           CK=$(sha256sum /tmp/mdrv-db.crate | cut -d' ' -f1)
           [ -n "$CK" ] || { echo "could not download mdrv-db $V crate"; exit 1; }
-          sed -e "s/@V@/$V/g" -e "s/@CK@/$CK/g" .github/aur/PKGBUILD.template > /home/builder/aur/PKGBUILD
+          # the PKGBUILD builds with the toolchain pinned in the repo (turso_core
+          # 0.8.x does not compile on newer rustc), substituted as @RUST@
+          R=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          [ -n "$R" ] || { echo "rust-toolchain.toml: no channel"; exit 1; }
+          sed -e "s/@V@/$V/g" -e "s/@CK@/$CK/g" -e "s/@RUST@/$R/g" .github/aur/PKGBUILD.template > /home/builder/aur/PKGBUILD
+          if grep -q '@[A-Z][A-Z]*@' /home/builder/aur/PKGBUILD; then
+            echo "unsubstituted placeholder left in PKGBUILD:"; grep -n '@[A-Z][A-Z]*@' /home/builder/aur/PKGBUILD
+            exit 1
+          fi
           chown -R builder:builder /home/builder/aur
           su builder -c "cd /home/builder/aur && makepkg --printsrcinfo > .SRCINFO"
       - name: Commit + push to AUR

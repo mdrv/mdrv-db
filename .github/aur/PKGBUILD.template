@@ -7,14 +7,20 @@ arch=('x86_64' 'aarch64')
 url="https://crates.io/crates/mdrv-db"
 license=('MIT')
 depends=('libgcc')
-makedepends=('cargo')
+# rustup instead of the distro rust: turso_core 0.8.x does not compile on
+# rustc >= 1.100 (E0308 in index_method/fts/directory.rs), and Arch ships the
+# latest stable. @RUST@ is substituted from rust-toolchain.toml by CI.
+makedepends=('rustup')
 source=("mdrv-db-$pkgver.crate::https://static.crates.io/crates/mdrv-db/mdrv-db-$pkgver.crate")
 sha256sums=('@CK@')
 options=('!debug' '!lto')
 
 build() {
   cd "mdrv-db-$pkgver"
-  cargo build --release --locked
+  export RUSTUP_TOOLCHAIN=@RUST@
+  # the CLI bin requires the `turso` feature; without it only the lib is built
+  # and package() below finds no binary
+  cargo build --release --locked --features turso
 }
 
 package() {

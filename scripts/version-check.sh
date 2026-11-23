@@ -10,5 +10,9 @@ for f in packages/db/package.json packages/db-config/package.json packages/db-ev
     fail=1
   fi
 done
+if ! grep -q "Current release: \*\*v$V\*\*" README.md; then
+  echo "version mismatch in README.md (expected v$V)" >&2
+  fail=1
+fi
 [ "$fail" -eq 0 ] && echo "versions in sync: $V"
 exit $fail
