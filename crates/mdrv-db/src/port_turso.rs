@@ -854,4 +854,189 @@ mod tests {
         e.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ---------------------------------------------------------------------
+    // recovery errors name the LSN; an operator skip (repair --skip-lsn) is
+    // the explicit way past a poison entry
+    // ---------------------------------------------------------------------
+
+    /// A request with no idempotency key that upserts one row of `t`.
+    fn plain(id: i64) -> MutateRequest {
+        MutateRequest {
+            actor: "test".into(),
+            ops: vec![sql_upsert(id)],
+            idem_key: None,
+            response: None,
+        }
+    }
+
+    /// Put the journaled entries back in play (watermark to 0) and drop a
+    /// table, so the entries must replay and the ones on that table cannot.
+    fn break_replay(dir: &std::path::Path, table: &str) {
+        let port = TursoPort::open(dir.join("app.db")).expect("port");
+        port.exec(&format!("DROP TABLE {table}"))
+            .expect("drop table");
+        port.exec("UPDATE _mdrv SET value = '0' WHERE key = 'applied_lsn'")
+            .expect("rewind watermark");
+        drop(port);
+    }
+
+    fn open_skipping(
+        dir: &std::path::Path,
+        name: &str,
+        lsns: Vec<u64>,
+    ) -> Result<Engine, crate::MdrvDbError> {
+        let port = TursoPort::open(dir.join("app.db")).expect("port");
+        Engine::open(
+            dir,
+            name,
+            Box::new(port),
+            EngineConfig {
+                skip_lsns: lsns,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn mark_of(e: &Engine, lsn: u64) -> Option<u8> {
+        e.marks
+            .get(lsn.to_be_bytes())
+            .expect("mark read")
+            .map(|m| m[0])
+    }
+
+    #[test]
+    fn replay_failure_names_the_poison_entry_and_a_skip_opens() {
+        let (dir, mut e) = fresh("poison-replay");
+        e.bootstrap(&["CREATE TABLE gone (id INTEGER PRIMARY KEY, v TEXT NOT NULL)".into()])
+            .expect("create gone");
+        let mut on_gone = plain(2);
+        if let Some(Op::Sql { table, .. }) = on_gone.ops.first_mut() {
+            *table = "gone".into();
+        }
+        for req in [plain(1), on_gone, plain(3)] {
+            e.execute(req).expect("execute");
+        }
+        assert_eq!(e.status()["applied_lsn"], serde_json::json!(3));
+        e.close().expect("close");
+        drop(e);
+
+        break_replay(&dir, "gone");
+
+        // default: halt, naming the entry and the way out
+        for _ in 0..2 {
+            let msg = open_skipping(&dir, "poison-replay", Vec::new())
+                .err()
+                .expect("open must fail")
+                .to_string();
+            assert!(msg.contains("lsn 2: replay failed"), "{msg}");
+            assert!(msg.contains("mdrv-db repair --skip-lsn 2"), "{msg}");
+        }
+
+        // the entry ahead of the poison one landed during the first failed
+        // open: the watermark sits at 1, so only entries 2 and 3 are in play
+        let mut e = open_skipping(&dir, "poison-replay", vec![2, 99]).expect("open with skip");
+        let rec = e.recovery_report().expect("recovery report").clone();
+        assert_eq!(rec.applied_before, 1, "the watermark moved past entry 1");
+        assert_eq!(rec.skipped_by_operator, vec![2]);
+        assert_eq!(rec.skip_unmatched, vec![99]);
+        assert_eq!(rec.replayed, 1, "entry 3 replays");
+        assert_eq!(e.status()["applied_lsn"], serde_json::json!(3));
+        assert_eq!(mark_of(&e, 2), Some(crate::entry::MARK_ABORTED));
+        let skipped: Vec<u64> = e
+            .report_export(0, 10_000)
+            .expect("report")
+            .iter()
+            .filter(|x| x["event"] == "recovery.skipped")
+            .filter_map(|x| x["data"]["lsn"].as_u64())
+            .collect();
+        assert_eq!(skipped, vec![2]);
+        assert_eq!(
+            e.query("SELECT id FROM t ORDER BY id", Vec::new())
+                .expect("rows")
+                .as_array()
+                .expect("array")
+                .len(),
+            2
+        );
+        e.close().expect("close");
+        drop(e);
+
+        // the same repair again: nothing left to skip, and nothing refused
+        let mut e = open_skipping(&dir, "poison-replay", vec![2]).expect("reopen");
+        let rec = e.recovery_report().expect("recovery report").clone();
+        assert!(rec.skipped_by_operator.is_empty());
+        assert!(rec.skip_unmatched.is_empty());
+        // an applied entry is refused, never un-applied
+        assert_eq!(mark_of(&e, 3), Some(crate::entry::MARK_COMMITTED));
+        e.close().expect("close");
+        drop(e);
+        let mut e = open_skipping(&dir, "poison-replay", vec![3]).expect("reopen");
+        let rec = e.recovery_report().expect("recovery report").clone();
+        assert!(rec.skipped_by_operator.is_empty());
+        assert_eq!(rec.skip_unmatched, vec![3]);
+        e.close().expect("close");
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_entries_are_all_named_and_skippable() {
+        let (dir, mut e) = fresh("poison-decode");
+        e.execute(plain(1)).expect("execute");
+        // bytes that are no TxEntry at all, and a well-formed entry whose
+        // lifecycle record is missing
+        e.wal
+            .insert(2u64.to_be_bytes().to_vec(), vec![0xFF, 0xFF])
+            .expect("plant junk");
+        let mut pending = vec![crate::entry::MARK_PENDING];
+        pending.extend_from_slice(&[7u8; 8]);
+        e.marks
+            .insert(2u64.to_be_bytes().to_vec(), pending)
+            .expect("mark junk pending");
+        let unmarked = postcard::to_allocvec(&crate::TxEntry {
+            v: crate::ENTRY_SCHEMA,
+            lsn: 3,
+            issued_at: 0,
+            actor: "test".into(),
+            ops: vec![sql_upsert(3)],
+        })
+        .expect("encode");
+        e.wal
+            .insert(3u64.to_be_bytes().to_vec(), unmarked)
+            .expect("plant unmarked");
+        e.close().expect("close");
+        drop(e);
+
+        // one open reports both, each with its own way out
+        let msg = open_skipping(&dir, "poison-decode", Vec::new())
+            .err()
+            .expect("open must fail")
+            .to_string();
+        assert!(msg.contains("lsn 2: cannot decode WAL entry"), "{msg}");
+        assert!(msg.contains("mdrv-db repair --skip-lsn 2"), "{msg}");
+        assert!(msg.contains("lsn 3: unknown mark 0"), "{msg}");
+        assert!(msg.contains("mdrv-db repair --skip-lsn 3"), "{msg}");
+
+        let mut e = open_skipping(&dir, "poison-decode", vec![2, 3]).expect("open with skips");
+        let rec = e.recovery_report().expect("recovery report").clone();
+        assert_eq!(rec.skipped_by_operator, vec![2, 3]);
+        assert!(rec.skip_unmatched.is_empty());
+        assert_eq!(rec.replayed, 0);
+        // the junk entry got a well-formed Aborted record without being read
+        let mark = e
+            .marks
+            .get(2u64.to_be_bytes())
+            .expect("mark read")
+            .expect("mark present")
+            .to_vec();
+        assert_eq!(mark.len(), crate::entry::MARK_LEN);
+        assert_eq!(mark[0], crate::entry::MARK_ABORTED);
+        // and the engine carries on from the next LSN
+        let out = e.execute(plain(9)).expect("execute after repair");
+        assert_eq!(out.lsn, 4);
+        e.close().expect("close");
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

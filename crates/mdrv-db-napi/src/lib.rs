@@ -51,8 +51,8 @@ pub struct MdrvDb {
 
 #[napi]
 impl MdrvDb {
-    /// Open (or create) a data dir and run recovery-on-open. Uses the v2
-    /// live/ layout when present (data dir = <root>/live), else flat.
+    /// Open (or create) a data dir and run recovery-on-open. Uses the
+    /// `<root>/live` fleet layout when present, else the flat layout.
     #[napi(constructor)]
     pub fn new(data_dir: String, name: String, fsync_each_write: Option<bool>) -> Result<Self> {
         let root = PathBuf::from(&data_dir);
@@ -62,6 +62,7 @@ impl MdrvDb {
         let port = mdrv_db::TursoPort::open(live.join("app.db")).map_err(Error::from_reason)?;
         let cfg = EngineConfig {
             fsync_each_write: fsync_each_write.unwrap_or(true),
+            ..Default::default()
         };
         let engine = Engine::open(&live, &name, Box::new(port), cfg)
             .map_err(|e| Error::from_reason(e.to_string()))?;

@@ -211,6 +211,19 @@ enum Cmd {
         #[arg(long, value_hint = ValueHint::DirPath)]
         backup: Option<PathBuf>,
     },
+    /// Mark WAL entries Aborted so recovery never replays them (the way past
+    /// a poison entry; that entry is lost by decision) — owner must be stopped
+    Repair {
+        /// Database directory (contains live/)
+        #[arg(value_hint = ValueHint::DirPath)]
+        data_dir: PathBuf,
+        /// LSN to skip (repeatable). The entry stays in the journal as Aborted
+        #[arg(long = "skip-lsn", value_name = "N")]
+        skip_lsn: Vec<u64>,
+        /// Engine name override (default: resolve_name order)
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Checkpoint the journal up to applied_lsn (prunes wal/marks below it) — owner must be stopped
     Checkpoint {
         #[arg(value_hint = ValueHint::DirPath)]
@@ -488,6 +501,54 @@ fn main() -> ExitCode {
                     Err(format!("verify FAILED\n{v}"))
                 }
             })
+        }
+        Cmd::Repair {
+            data_dir,
+            skip_lsn,
+            name,
+        } => {
+            if skip_lsn.is_empty() {
+                eprintln!(
+                    "nothing to repair: pass --skip-lsn N \
+                     (recovery halts on the first problem by default)"
+                );
+                return ExitCode::from(2);
+            }
+            let n = resolve_name(&data_dir, &name);
+            let cfg = mdrv_db::EngineConfig {
+                skip_lsns: skip_lsn,
+                ..Default::default()
+            };
+            let mut e = match engine_open::open_engine_with(&data_dir, &n, false, cfg) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let rec = e.recovery_report().cloned().expect("set at open");
+            let _ = e.close();
+            println!("repair → {}", data_dir.display());
+            for lsn in &rec.skipped_by_operator {
+                println!("lsn {lsn} marked Aborted: recovery will never replay it");
+            }
+            println!(
+                "recovery: {}",
+                serde_json::to_string_pretty(&rec).unwrap_or_else(|_| format!("{rec:?}"))
+            );
+            if rec.skip_unmatched.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                eprintln!(
+                    "not skipped (already applied, or no such entry above the watermark): {}",
+                    rec.skip_unmatched
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                ExitCode::from(1)
+            }
         }
         Cmd::Backup {
             data_dir,

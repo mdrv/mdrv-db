@@ -39,12 +39,19 @@ pub struct EngineConfig {
     /// false = group-commit style durability (OS buffers; still crash-safe,
     /// not power-loss-safe). Configurable per DB — default true.
     pub fsync_each_write: bool,
+    /// WAL entries (by LSN) that recovery must never replay: each one is
+    /// marked Aborted at open. For an operator repairing a poison entry
+    /// (`mdrv-db repair --skip-lsn`); it is a decision to lose that entry.
+    /// The default is empty: recovery halts on the first problem.
+    #[serde(default)]
+    pub skip_lsns: Vec<u64>,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             fsync_each_write: true,
+            skip_lsns: Vec::new(),
         }
     }
 }
@@ -85,6 +92,14 @@ pub struct RecoveryReport {
     /// expiry-index entries created at open (dirs written before the index)
     #[serde(default)]
     pub idem_indexed: u64,
+    /// WAL entries (LSNs, ascending) marked Aborted because
+    /// `EngineConfig::skip_lsns` listed them: an operator's repair
+    #[serde(default)]
+    pub skipped_by_operator: Vec<u64>,
+    /// entries in `EngineConfig::skip_lsns` that were not waiting above the
+    /// watermark (already applied, or no such LSN): nothing was done to them
+    #[serde(default)]
+    pub skip_unmatched: Vec<u64>,
 }
 
 pub struct Engine {
@@ -112,6 +127,8 @@ pub struct Engine {
     /// read-modify-use LSN allocation into duplicate WAL keys.
     pub(crate) write_mu: std::sync::Mutex<()>,
     pub(crate) open: bool,
+    /// What recovery did at this open (set once, right after `recover`).
+    pub(crate) recovery: std::sync::OnceLock<RecoveryReport>,
 }
 
 const META_APPLIED: &str = "applied_lsn"; // mirror of port watermark (info only)
@@ -136,6 +153,11 @@ pub(crate) fn idem_rec(state: u8, lsn: u64, ts_ms: i64, response: &[u8]) -> Vec<
     rec.extend_from_slice(&ts_ms.to_be_bytes());
     rec.extend_from_slice(response);
     rec
+}
+
+/// LSN encoded in a WAL / marks key.
+fn key_lsn(k: &[u8]) -> u64 {
+    u64::from_be_bytes(k[..8].try_into().expect("8-byte key"))
 }
 
 /// Journal timestamp carried by an idem record; None for a malformed one.
@@ -228,9 +250,11 @@ impl Engine {
             upload_seq: AtomicU64::new(0),
             write_mu: std::sync::Mutex::new(()),
             open: true,
+            recovery: std::sync::OnceLock::new(),
         };
 
         let rec = engine.recover()?;
+        let _ = engine.recovery.set(rec.clone());
         engine.sweep_staging_guarded();
         engine.report(
             1,
@@ -655,27 +679,71 @@ impl Engine {
         // collect committed + journaled intents above the watermark; replay
         // both (a PENDING entry above the watermark never reached the port,
         // so applying it is safe and closes the silent-pending-forever hole)
+        //
+        // An operator's skip list beats everything for the entries it
+        // names: they are marked Aborted before anyone decodes or replays
+        // them. Anything not listed still halts the open on the first
+        // problem, and the error names the LSN and the way out.
+        let mut skip_unmatched: Vec<u64> = self.cfg.skip_lsns.clone();
+        let mut skipped_by_operator: Vec<u64> = Vec::new();
         let mut batch: Vec<TxEntry> = Vec::new();
+        // every unreadable entry, collected so one repair round sees them all
+        let mut problems: Vec<String> = Vec::new();
         for kv in self.wal.range(from.to_be_bytes()..=u64::MAX.to_be_bytes()) {
             let (k, v) = kv.into_inner()?;
-            let lsn = u64::from_be_bytes(k[..8].try_into().expect("8-byte key"));
+            let lsn = key_lsn(&k);
             let mark = self.marks.get(&k)?;
             let status = mark.as_ref().and_then(|m| m.first().copied()).unwrap_or(0);
+            if let Some(i) = skip_unmatched.iter().position(|s| *s == lsn) {
+                skip_unmatched.remove(i);
+                if status != MARK_ABORTED {
+                    self.abort_forever(&k, &v, mark.as_ref().map(|m| &m[..]))?;
+                    let _ = self.report(3, "recovery.skipped", Some(json!({ "lsn": lsn })));
+                    skipped_by_operator.push(lsn);
+                    continue;
+                }
+                // already Aborted (an earlier repair): nothing left to do
+            }
             match status {
-                MARK_COMMITTED | MARK_PENDING => {
-                    let entry: TxEntry = postcard::from_bytes(&v)?;
-                    batch.push(entry);
-                    if status == MARK_PENDING {
-                        pending += 1;
+                MARK_COMMITTED | MARK_PENDING => match postcard::from_bytes::<TxEntry>(&v) {
+                    Ok(entry) => {
+                        batch.push(entry);
+                        if status == MARK_PENDING {
+                            pending += 1;
+                        }
+                    }
+                    Err(e) => problems.push(format!(
+                        "lsn {lsn}: cannot decode WAL entry: {e}. \
+                             Skip it explicitly if it is beyond saving: \
+                             mdrv-db repair --skip-lsn {lsn}"
+                    )),
+                },
+                MARK_ABORTED => aborted += 1,
+                _ => problems.push(format!(
+                    "lsn {lsn}: unknown mark {status}. \
+                     Skip the entry explicitly: mdrv-db repair --skip-lsn {lsn}"
+                )),
+            }
+        }
+        if !problems.is_empty() {
+            return Err(MdrvDbError::Corrupt(problems.join("\n")));
+        }
+        // a listed entry below the watermark that is already Aborted was
+        // handled by an earlier repair: the request is satisfied
+        if !skip_unmatched.is_empty() {
+            let mut satisfied = Vec::new();
+            for lsn in &skip_unmatched {
+                if *lsn <= applied_before {
+                    let status = self
+                        .marks
+                        .get(lsn.to_be_bytes())?
+                        .and_then(|m| m.first().copied());
+                    if status == Some(MARK_ABORTED) {
+                        satisfied.push(*lsn);
                     }
                 }
-                MARK_ABORTED => aborted += 1,
-                _ => {
-                    return Err(MdrvDbError::Corrupt(format!(
-                        "lsn {lsn}: unknown mark {status}"
-                    )));
-                }
             }
+            skip_unmatched.retain(|lsn| !satisfied.contains(lsn));
         }
 
         // finish entries the port already applied but whose lifecycle
@@ -686,7 +754,12 @@ impl Engine {
             if mark.as_ref().and_then(|m| m.first()) != Some(&MARK_PENDING) {
                 continue;
             }
-            let entry: TxEntry = postcard::from_bytes(&v)?;
+            let entry: TxEntry = postcard::from_bytes(&v).map_err(|e| {
+                MdrvDbError::Corrupt(format!(
+                    "lsn {}: cannot decode WAL entry (lifecycle record still pending): {e}",
+                    key_lsn(&k)
+                ))
+            })?;
             let hash8 = mark.as_ref().map(|m| m[1..].to_vec()).unwrap_or_default();
             let mut b = self.db.batch();
             let mut mark_committed = Vec::with_capacity(MARK_LEN);
@@ -694,20 +767,44 @@ impl Engine {
             mark_committed.extend_from_slice(&hash8);
             b.insert(&self.marks, k.as_slice(), mark_committed.as_slice());
             b.commit()?;
-            for op in &entry.ops {
-                if let Op::BlobPut { hash_hex } = op {
-                    if !self.blobs.promote(hash_hex)? {
-                        self.record_missing_blob(entry.lsn, hash_hex, "recovery.finish");
-                    }
-                }
-            }
+            self.promote_blobs(&entry, "recovery.finish")?;
             completed += 1;
         }
 
         // replay in LSN order, grouped transactions
         const GROUP: usize = 500;
         for group in batch.chunks(GROUP) {
-            self.apply_group(group)?;
+            if self.apply_group(group).is_err() {
+                // The group failed as one transaction. Replay it entry by
+                // entry to name the poison one; the entries ahead of it
+                // land and carry the watermark, so the next open resumes
+                // exactly at the failure.
+                let mut poison: Option<MdrvDbError> = None;
+                for entry in group {
+                    match self.apply_entry(entry) {
+                        Ok(()) => self.applied.store(entry.lsn, Ordering::SeqCst),
+                        Err(e) => {
+                            let _ = self.report(
+                                3,
+                                "recovery.failed",
+                                Some(json!({ "lsn": entry.lsn, "error": e.to_string() })),
+                            );
+                            poison = Some(MdrvDbError::Corrupt(format!(
+                                "lsn {}: replay failed: {e}. Fix the cause, or skip \
+                                 this entry explicitly: mdrv-db repair --skip-lsn {}",
+                                entry.lsn, entry.lsn
+                            )));
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = poison {
+                    return Err(e);
+                }
+                // every entry applied alone: the group failure was not one
+                // entry's fault (a transient port error). Count the group as
+                // replayed and carry on.
+            }
             let last = group.last().expect("non-empty group").lsn;
             self.applied.store(last, Ordering::SeqCst);
             replayed += group.len() as u64;
@@ -782,7 +879,28 @@ impl Engine {
             completed,
             idem_expired,
             idem_indexed,
+            skipped_by_operator,
+            skip_unmatched,
         })
+    }
+
+    /// Mark a WAL entry Aborted for good (an operator's skip). Keeps the
+    /// entry hash the existing mark carries; a missing or mangled mark gets
+    /// one derived from the entry bytes, without decoding them.
+    fn abort_forever(
+        &self,
+        key: &[u8],
+        entry: &[u8],
+        mark: Option<&[u8]>,
+    ) -> Result<(), MdrvDbError> {
+        let mut m = Vec::with_capacity(MARK_LEN);
+        m.push(MARK_ABORTED);
+        match mark.filter(|m| m.len() == MARK_LEN) {
+            Some(existing) => m.extend_from_slice(&existing[1..]),
+            None => m.extend_from_slice(&blake3::hash(entry).as_bytes()[..8]),
+        }
+        self.marks.insert(key.to_vec(), m)?;
+        Ok(())
     }
 
     /// Remove staging leftovers no live WAL entry references and older than
@@ -828,24 +946,65 @@ impl Engine {
         }
     }
 
+    /// Statements of one journaled entry (no watermark fence). A translation
+    /// failure names the LSN: by now the entry comes from the journal, not
+    /// from a caller who could be told.
+    fn entry_stmts(&self, entry: &TxEntry) -> Result<Vec<Stmt>, MdrvDbError> {
+        let mut stmts = Vec::new();
+        for op in &entry.ops {
+            if let Op::Sql {
+                kind,
+                table,
+                pk_col,
+                columns,
+                values,
+                pk,
+            } = op
+            {
+                stmts.push(
+                    op_to_stmt(*kind, table, pk_col, columns, values, pk, entry.lsn).map_err(
+                        |e| {
+                            MdrvDbError::Corrupt(format!(
+                                "lsn {}: cannot translate the journaled op: {e}",
+                                entry.lsn
+                            ))
+                        },
+                    )?,
+                );
+            }
+        }
+        Ok(stmts)
+    }
+
+    /// One entry's transaction: its statements, the watermark fence, then
+    /// blob promotion.
+    fn apply_entry(&self, entry: &TxEntry) -> Result<(), MdrvDbError> {
+        let mut stmts = self.entry_stmts(entry)?;
+        stmts.push(Stmt {
+            sql: "UPDATE _mdrv SET value = ? WHERE key = 'applied_lsn'".into(),
+            params: vec![PortValue::Text(entry.lsn.to_string())],
+        });
+        self.port.exec_tx(&stmts).map_err(MdrvDbError::Port)?;
+        self.promote_blobs(entry, "recovery.replay")
+    }
+
+    /// Re-promote the blobs a journaled entry references; a missing one is
+    /// reported (level 3), not fatal.
+    fn promote_blobs(&self, entry: &TxEntry, stage: &str) -> Result<(), MdrvDbError> {
+        for op in &entry.ops {
+            if let Op::BlobPut { hash_hex } = op {
+                if !self.blobs.promote(hash_hex)? {
+                    self.record_missing_blob(entry.lsn, hash_hex, stage);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn apply_group(&self, group: &[TxEntry]) -> Result<(), MdrvDbError> {
         let mut stmts = Vec::new();
         for entry in group {
-            for op in &entry.ops {
-                if let Op::Sql {
-                    kind,
-                    table,
-                    pk_col,
-                    columns,
-                    values,
-                    pk,
-                } = op
-                {
-                    stmts.push(op_to_stmt(
-                        *kind, table, pk_col, columns, values, pk, entry.lsn,
-                    )?);
-                }
-            }
+            stmts.extend(self.entry_stmts(entry)?);
         }
         let last_lsn = group.last().expect("non-empty group").lsn;
         stmts.push(Stmt {
@@ -853,15 +1012,8 @@ impl Engine {
             params: vec![PortValue::Text(last_lsn.to_string())],
         });
         self.port.exec_tx(&stmts).map_err(MdrvDbError::Port)?;
-        // re-promote any blobs the entries reference
         for entry in group {
-            for op in &entry.ops {
-                if let Op::BlobPut { hash_hex } = op {
-                    if !self.blobs.promote(hash_hex)? {
-                        self.record_missing_blob(entry.lsn, hash_hex, "recovery.replay");
-                    }
-                }
-            }
+            self.promote_blobs(entry, "recovery.replay")?;
         }
         Ok(())
     }
@@ -957,6 +1109,11 @@ impl Engine {
             "fsync_each_write": self.cfg.fsync_each_write,
             "root": self.root.display().to_string(),
         })
+    }
+
+    /// What recovery did when this engine was opened.
+    pub fn recovery_report(&self) -> Option<&RecoveryReport> {
+        self.recovery.get()
     }
 
     /// Public flush+fsync (close-equivalent; Drop also attempts this).

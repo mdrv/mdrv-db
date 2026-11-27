@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Comprehensive CLI test for mdrv-db (v2). Run from repo root:
+# Comprehensive CLI test for mdrv-db. Run from repo root:
 #   bash scripts/cli-test.sh
 set -u
 BIN=target/release/mdrv-db
@@ -23,7 +23,7 @@ OUT=$($BIN completion print 2>&1) && expect_contains "completion print spec" "$O
 OUT=$($BIN completion print --shell zsh 2>&1) && expect_contains "completion print --shell zsh" "$OUT" "#compdef mdrv-db" || bad "completion print --shell zsh failed"
 if $BIN carapace install >/dev/null 2>&1; then bad "carapace subcommand should be gone"; else ok "carapace subcommand removed"; fi
 OUT=$($BIN --help 2>&1)
-for sub in init info dump verify backup restore rebuild checkpoint prune config completion blob selftest; do
+for sub in init info dump verify backup restore rebuild repair checkpoint prune config completion blob selftest; do
   expect_contains "help lists '$sub'" "$OUT" "$sub"
 done
 
@@ -267,6 +267,47 @@ OUT=$($BIN blob get "$RDB" "$H2" 2>&1); check "rebuild: post-backup blob survive
 $BIN verify "$RDB" >/dev/null 2>&1; check "rebuild: verify clean after" 0 $?
 $BIN rebuild "$RDB" --backup "$T/nope" >/dev/null 2>&1; check "rebuild: bad --backup fails" 1 $?
 mkdir -p "$T/nobk" && $BIN rebuild "$T/nobk" >/dev/null 2>&1; check "rebuild: no backups fails" 1 $?
+
+# --- 9c. repair: a poison entry is named, and only an explicit skip passes it ---
+# A fresh dir given another database's journal (the port has no watermark
+# and none of the tables) makes every journaled row op a poison entry.
+PDB=$T/pdb
+SRC=$S/fault_after_persist_fsync_true
+OUT=$($BIN init "$PDB" 2>&1); check "repair: init pdb" 0 $?
+rm -rf "$PDB/live/fjall" && cp -a "$SRC/fjall" "$PDB/live/fjall"
+NWAL=$($BIN dump wal "$PDB" --limit 50 --json 2>/dev/null | grep -c '"lsn"')
+[ "$NWAL" -ge 1 ] && [ "$NWAL" -le 20 ] && ok "journal transplanted ($NWAL entries)" || bad "unexpected journal size: $NWAL"
+PROBE=$($BIN blob get "$PDB" 0000000000000000000000000000000000000000000000000000000000000000 2>&1)
+expect_contains "default recovery halts on the poison entry" "$PROBE" "engine open failed: corrupt: lsn "
+expect_contains "the halt names the failure" "$PROBE" ": replay failed"
+expect_contains "the halt names the way out" "$PROBE" "mdrv-db repair --skip-lsn"
+$BIN repair "$PDB" >/dev/null 2>&1; check "repair without --skip-lsn is a usage error" 2 $?
+OUT=$($BIN repair "$PDB" --skip-lsn 999999 2>&1); check "repair still halts on an unlisted entry" 1 $?
+expect_contains "unlisted entry still named" "$OUT" "mdrv-db repair --skip-lsn"
+SKIPPED=""
+for _ in $(seq 1 50); do
+  PROBE=$($BIN blob get "$PDB" 0000000000000000000000000000000000000000000000000000000000000000 2>&1)
+  printf '%s' "$PROBE" | grep -q ": replay failed" || break
+  K=$(printf '%s' "$PROBE" | grep -oE 'lsn [0-9]+: replay failed' | head -1 | grep -oE '[0-9]+')
+  [ -n "$K" ] || { bad "could not read the poison LSN from: $PROBE"; break; }
+  OUT=$($BIN repair "$PDB" --skip-lsn "$K" 2>&1); check "repair --skip-lsn $K" 0 $? || break
+  expect_contains "lsn $K reported as marked Aborted" "$OUT" "lsn $K marked Aborted"
+  if printf '%s\n' "$OUT" | grep -A3 '"skipped_by_operator"' | grep -qE "^ +$K\$"; then ok "lsn $K in the recovery report"; else bad "lsn $K missing from the recovery report"; fi
+  SKIPPED="$SKIPPED $K"
+done
+[ -n "$SKIPPED" ] && ok "poison entries skipped one by one:$SKIPPED" || bad "no poison entry was skipped"
+expect_contains "engine opens again" "$PROBE" "no blob "
+set -- $SKIPPED
+FIRST=$1
+OUT=$($BIN dump marks "$PDB" --status aborted --limit 500 2>&1); check "dump marks --status aborted" 0 $?
+for K in $SKIPPED; do
+  if printf '%s\n' "$OUT" | grep -qE "^$K +aborted"; then ok "mark of lsn $K is aborted"; else bad "mark of lsn $K is not aborted"; fi
+done
+OUT=$($BIN repair "$PDB" --skip-lsn "$FIRST" 2>&1); check "repair again: already Aborted is fine" 0 $?
+if printf '%s' "$OUT" | grep -q "marked Aborted"; then bad "second repair claims to skip again"; else ok "second repair skips nothing"; fi
+OUT=$($BIN repair "$PDB" --skip-lsn 999999 2>&1); check "repair: unknown LSN refused" 1 $?
+expect_contains "unknown LSN explained" "$OUT" "not skipped"
+OUT=$($BIN repair "$T/nope" --skip-lsn 1 2>&1); check "repair: missing dir fails" 1 $?
 
 echo
 # --- carapace install (user spec dir; system-wide is ignored by carapace-bin) ---
