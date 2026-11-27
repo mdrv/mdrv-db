@@ -15,6 +15,7 @@ pub mod fault;
 pub mod port;
 #[cfg(feature = "turso")]
 pub mod port_turso;
+mod querygate;
 pub mod verify;
 
 pub use blob::BlobStore;

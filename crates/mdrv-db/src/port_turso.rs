@@ -791,4 +791,67 @@ mod tests {
         e.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // -- read gate -----------------------------------------------------------
+
+    /// The port runs whatever statement comes first in the text and drops
+    /// the rest, so `Engine::query` is where a write, or a second statement
+    /// riding behind a read, has to stop.
+    #[test]
+    fn query_gate_blocks_writes_and_stacked_statements() {
+        let (dir, mut e) = fresh("query-gate");
+        e.execute(MutateRequest {
+            actor: "test".into(),
+            ops: vec![sql_upsert(1), sql_upsert(2)],
+            idem_key: None,
+            response: None,
+        })
+        .expect("seed");
+
+        for sql in [
+            "DELETE FROM t",
+            "SELECT 1; DELETE FROM t",
+            "SELECT 1; -- gap\nDELETE FROM t",
+            "SELECT 1; /* gap */ DELETE FROM t",
+            "WITH x AS (SELECT 1) DELETE FROM t",
+            "WITH old AS (SELECT * FROM t) REPLACE INTO t SELECT * FROM old",
+            "selectx from t",
+            "PRAGMA journal_mode = OFF",
+            "SELECT 'unterminated",
+        ] {
+            let err = e.query(sql, vec![]).expect_err(sql);
+            assert!(
+                matches!(err, crate::MdrvDbError::Usage(_)),
+                "{sql:?}: {err}"
+            );
+        }
+        let n = e
+            .query("SELECT COUNT(*) AS n FROM t", vec![])
+            .expect("count")[0]["n"]
+            .clone();
+        assert_eq!(n, serde_json::json!(2), "nothing got through the gate");
+
+        // reads the old gate turned away
+        let rows = e
+            .query("SELECT ';' AS s", vec![])
+            .expect("semicolon in a literal");
+        assert_eq!(rows[0]["s"], serde_json::json!(";"));
+        let rows = e
+            .query("WITH x AS (SELECT 1 AS a) SELECT a FROM x;", vec![])
+            .expect("with");
+        assert_eq!(rows[0]["a"], serde_json::json!(1));
+        let rows = e
+            .query("-- lead comment\nSELECT id FROM t ORDER BY id", vec![])
+            .expect("lead comment");
+        assert_eq!(rows.as_array().expect("rows").len(), 2);
+        let rows = e
+            .query(
+                "SELECT v FROM t WHERE id = ?; -- trailing",
+                vec![PortValue::Int(2)],
+            )
+            .expect("params");
+        assert_eq!(rows.as_array().expect("rows").len(), 1);
+        e.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -18,7 +18,9 @@ pub trait DataPort: Send + Sync {
     fn exec_tx(&self, stmts: &[Stmt]) -> Result<u64, String>;
     /// Autocommit single statement (DDL, VACUUM INTO, PRAGMA...).
     fn exec(&self, sql: &str) -> Result<u64, String>;
-    /// SELECT-only read path (enforced by callers; ports may also check).
+    /// Read path for one `SELECT` / `WITH ... SELECT` statement. Ports do
+    /// not check: `Engine::query` gates the text first (`querygate`), and
+    /// any port-side query must stay behind that gate.
     fn query(&self, sql: &str, params: &[PortValue]) -> Result<QueryOut, String>;
     /// Engine integrity opinion ("ok" or diagnostics).
     fn integrity_check(&self) -> Result<String, String>;

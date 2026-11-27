@@ -597,21 +597,15 @@ impl Engine {
         (pruned, stale)
     }
 
-    /// Read-only SELECT path. Rejects anything that is not a SELECT.
+    /// Read-only SELECT path: one statement, `SELECT` or `VALUES`, bare or
+    /// behind a `WITH` clause (see `querygate`). The port cannot tell a
+    /// read from a write, so this gate is the enforcement.
     pub fn query(
         &self,
         sql: &str,
         params: Vec<PortValue>,
     ) -> Result<serde_json::Value, MdrvDbError> {
-        let t = sql.trim_start();
-        let head = t
-            .as_bytes()
-            .first()
-            .map(|b| b.to_ascii_lowercase())
-            .unwrap_or(0);
-        if head != b's' || !t.to_ascii_lowercase().starts_with("select") || sql.contains(';') {
-            return Err(MdrvDbError::Usage("query() is SELECT-only".into()));
-        }
+        crate::querygate::check(sql).map_err(MdrvDbError::Usage)?;
         let out = self.port.query(sql, &params).map_err(MdrvDbError::Port)?;
         // Named-row objects: {col: value}. Zero rows => zero objects
         // (names are unknowable then; callers treat [] as "no rows").
