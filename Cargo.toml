@@ -6,6 +6,9 @@ members = ["crates/mdrv-db", "crates/mdrv-db-napi"]
 edition = "2021"
 version = "0.6.4"
 license = "MIT"
+# Lower bound only (File::try_lock needs 1.89). The upper bound is the
+# toolchain, which cargo cannot express: with turso on 0.8.x the crate does
+# not compile on rustc >= 1.100 (see rust-toolchain.toml).
 rust-version = "1.89"
 repository = "https://github.com/mdrv/mdrv-db"
 
@@ -19,7 +22,12 @@ blake3 = "1"
 sha2 = "0.11"
 thiserror = "2"
 regex = "1"
-turso = "0.8"
+# Exact on purpose: 0.8.4 is the release this crate is built and tested
+# against. turso declares no rust-version, so a newer 0.8.x could break the
+# build at compile time rather than at resolve time. 0.9 is pre-release only
+# for now; move there together with rust-toolchain.toml, release.yml and the
+# AUR recipe.
+turso = "=0.8.4"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 carapace_spec_clap = "1"
