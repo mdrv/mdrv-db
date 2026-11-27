@@ -3,33 +3,25 @@
 #
 #   scripts/bump.sh 0.6.5
 #
-# Refuses a tree with uncommitted changes, a version that does not come after
-# the current one, and a version that has a tag already. The tag is the next
-# step, `just tag`: a second, deliberate step.
+# Refuses a tree with uncommitted changes, a version that is not X.Y.Z or
+# does not come after the current one, and a version that has a tag already.
+# The tag is the next step, `just tag`: a second, deliberate step.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 NEW=${1:-}
-SEMVER='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
-[[ $NEW =~ $SEMVER ]] || { echo "usage: scripts/bump.sh <x.y.z> (got '$NEW')" >&2; exit 2; }
+VER='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+[[ $NEW =~ $VER ]] || {
+  echo "usage: scripts/bump.sh <x.y.z> (got '$NEW')" >&2
+  echo "a pre-release cannot be released: the AUR package version takes no hyphen" >&2
+  exit 2
+}
 [ -z "$(git status --porcelain)" ] || { echo "refusing: uncommitted changes. Commit or stash them first:" >&2; git status --short >&2; exit 1; }
 OLD=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
 
-# succeeds when $1 is a later release than $2: the three numbers first, then
-# a pre-release before the release it names, two pre-releases as text
+# succeeds when $1 is a later release than $2: the three numbers, each in turn
 newer() {
-  local a=${1%%-*} b=${2%%-*}
-  if [ "$a" != "$b" ]; then
-    [ "$(printf '%s\n%s\n' "$b" "$a" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)" = "$a" ]
-  elif [ "$1" = "$2" ]; then
-    return 1
-  elif [[ $2 == *-* && $1 != *-* ]]; then
-    return 0
-  elif [[ $1 == *-* && $2 == *-* ]]; then
-    [[ ${1#*-} > ${2#*-} ]]
-  else
-    return 1
-  fi
+  [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$2" "$1" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)" = "$1" ]
 }
 newer "$NEW" "$OLD" || { echo "refusing: $NEW does not come after $OLD" >&2; exit 1; }
 if git rev-parse -q --verify "refs/tags/v$NEW" >/dev/null; then

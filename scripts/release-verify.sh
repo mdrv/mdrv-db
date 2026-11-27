@@ -8,8 +8,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 V=${1:-}
-SEMVER='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
-[[ $V =~ $SEMVER ]] || { echo "usage: scripts/release-verify.sh <x.y.z>" >&2; exit 2; }
+VER='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+[[ $V =~ $VER ]] || { echo "usage: scripts/release-verify.sh <x.y.z>" >&2; exit 2; }
 TAG=v$V
 REPO=$(grep -m1 '^repository = ' Cargo.toml | sed 's/repository = "\(.*\)"/\1/')
 fail=0
@@ -31,14 +31,13 @@ except Exception:
 
 echo "release $TAG"
 
-# 1. the tag and the commit it names
+# 1. the tag and the commit it names: annotated, and saying its version in all
+#    seven places (the check the release workflow starts with)
 HAVE_TAG=0
 if git rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null; then
   HAVE_TAG=1
-  if [ "$(git cat-file -t "refs/tags/$TAG")" = tag ]; then good "tag $TAG is annotated"
-  else bad "tag $TAG is lightweight (the release wants an annotated one)"; fi
-  if OUT=$(scripts/version-check.sh --tag "$TAG" 2>&1); then good "its commit says $V in all 7 places"
-  else bad "its commit does not say $V everywhere: $(printf '%s' "$OUT" | tr '\n' ';')"; fi
+  if OUT=$(scripts/tag-check.sh "$TAG" 2>&1); then good "$OUT"
+  else bad "tag $TAG is not a release tag: $(printf '%s' "$OUT" | tr '\n' ';')"; fi
 else
   bad "no tag $TAG in this clone (git fetch --tags)"
 fi

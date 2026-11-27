@@ -2,7 +2,9 @@
 # Every place a release writes its version must say the same thing: the
 # workspace version, Cargo.lock, the three npm packages, the README line and
 # the napi crate's path dependency. Every workflow must build with the
-# toolchain pinned in rust-toolchain.toml.
+# toolchain pinned in rust-toolchain.toml. A version is X.Y.Z: the release
+# workflow publishes to the AUR as well, and a makepkg pkgver takes no hyphen,
+# so a pre-release cannot go out this way.
 #
 #   scripts/version-check.sh               the working tree
 #   scripts/version-check.sh --tag vX.Y.Z  the commit the tag points at, which
@@ -25,20 +27,20 @@ esac
 fail=0
 bad() { echo "$*" >&2; fail=1; }
 
-# X.Y.Z as semver writes it (no leading zeros), with an optional pre-release
-SEMVER='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+# X.Y.Z as semver writes a release version (no leading zeros)
+VER='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 
 # read <path>: the working tree's file, or the tagged commit's
 if [ -n "$TAG" ]; then
   V=${TAG#v}
-  [[ $V =~ $SEMVER ]] || { echo "tag $TAG is not vX.Y.Z" >&2; exit 2; }
+  [[ $V =~ $VER ]] || { echo "tag $TAG is not vX.Y.Z" >&2; exit 2; }
   git rev-parse -q --verify "$TAG^{commit}" >/dev/null || { echo "no tag $TAG in this clone (git fetch --tags)" >&2; exit 1; }
   read_file() { git show "$TAG:$1" 2>/dev/null || true; }
 else
   V=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/' || true)
   read_file() { cat "$1"; }
 fi
-[[ $V =~ $SEMVER ]] || bad "'$V' is not X.Y.Z"
+[[ $V =~ $VER ]] || bad "'$V' is not X.Y.Z"
 workflow_files() { # the .yml and .yaml files of .github/workflows, bare names
   local f
   if [ -n "$TAG" ]; then
