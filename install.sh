@@ -10,6 +10,7 @@
 #
 # Windows: use install.ps1 instead (same release page).
 # Upgrade any time by running it again.
+# shellcheck disable=SC2016  # the rc file gets $PATH unexpanded, on purpose
 
 set -eu
 

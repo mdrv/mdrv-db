@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Comprehensive CLI test for mdrv-db. Run from repo root:
 #   bash scripts/cli-test.sh
+# shellcheck disable=SC2015  # `[ cond ] && ok "..." || bad "..."` is the idiom of this file; ok and bad always return 0
 set -u
 BIN=target/release/mdrv-db
 T=/tmp/opencode/cli-test
@@ -17,11 +18,16 @@ expect_contains() { # desc, haystack, needle
 expect_fixed() { # desc, haystack, literal (expect_contains takes a regex: `*` and friends differ)
   if printf '%s\n' "$2" | grep -qF -- "$3"; then ok "$1"; else bad "$1 (missing: $3)"; fi
 }
+partial_dir() { # succeeds when a *.partial entry was left under $1
+  local f
+  for f in "$1"/*.partial; do [ -e "$f" ] && return 0; done
+  return 1
+}
 
 rm -rf "$T" "$S"; mkdir -p "$T"
 
 # --- 1. completion + help navigation
-OUT=$($BIN completion 2>&1); [ $? -eq 0 ] && expect_contains "completion (bare) prints carapace spec" "$OUT" "name: mdrv-db" || bad "completion failed"
+OUT=$($BIN completion 2>&1) && expect_contains "completion (bare) prints carapace spec" "$OUT" "name: mdrv-db" || bad "completion failed"
 OUT=$($BIN completion print 2>&1) && expect_contains "completion print spec" "$OUT" "name: mdrv-db" || bad "completion print failed"
 OUT=$($BIN completion print --shell zsh 2>&1) && expect_contains "completion print --shell zsh" "$OUT" "#compdef mdrv-db" || bad "completion print --shell zsh failed"
 if $BIN carapace install >/dev/null 2>&1; then bad "carapace subcommand should be gone"; else ok "carapace subcommand removed"; fi
@@ -137,11 +143,11 @@ mkdir -p "$T/bk-full" && printf 'keep' > "$T/bk-full/keep.txt"
 OUT=$($BIN backup "$DB" --dest "$T/bk-full" 2>&1); check "backup: non-empty dest refused" 1 $?
 expect_contains "non-empty dest explained" "$OUT" "not empty"
 [ "$(cat "$T/bk-full/keep.txt")" = "keep" ] && ok "non-empty dest untouched" || bad "dest clobbered"
-[ -z "$(ls -A "$T" | grep '\.partial$')" ] && ok "refused backup leaves no .partial dir" || bad "partial dir left behind"
+partial_dir "$T" && bad "partial dir left behind" || ok "refused backup leaves no .partial dir"
 mkdir -p "$T/bk-empty"
 OUT=$($BIN backup "$DB" --dest "$T/bk-empty" 2>&1); check "backup: existing empty dest accepted" 0 $?
 [ -f "$T/bk-empty/manifest.json" ] && ok "backup into empty dest has a manifest" || bad "empty dest backup has no manifest"
-[ -z "$(ls -A "$T" | grep '\.partial$')" ] && ok "no .partial dir after a good backup" || bad "partial dir left behind"
+partial_dir "$T" && bad "partial dir left behind" || ok "no .partial dir after a good backup"
 [ -z "$(find "$T/bk-empty" -name '.staging')" ] && ok "backup never carries .staging" || bad ".staging copied into the backup"
 # regression: a flat-layout envelope (fjall/ at the root) must not be
 # shadowed by a fresh live/ dir created by restore
@@ -173,13 +179,13 @@ expect_contains "daemon job reports ok" "$OUT" "\[dtest\] ok"
 OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon status 2>&1); check "daemon status" 0 $?
 expect_contains "status shows dtest" "$OUT" "dtest"
 expect_contains "status --json emits rows" "$(MDRV_DB_CONFIG=$DCFG $BIN daemon status --json 2>&1)" '"slug": "dtest"'
-N1=$(ls -1d "$T/dtest/recovery/"*-daemon 2>/dev/null | wc -l)
+N1=$(find "$T/dtest/recovery" -maxdepth 1 -name '*-daemon' | wc -l)
 MDRV_DB_CONFIG=$DCFG $BIN daemon run dtest --once >/dev/null 2>&1
-N2=$(ls -1d "$T/dtest/recovery/"*-daemon 2>/dev/null | wc -l)
+N2=$(find "$T/dtest/recovery" -maxdepth 1 -name '*-daemon' | wc -l)
 [ "$N1" = 1 ] && [ "$N2" = 2 ] && ok "second run adds a backup" || bad "backup count $N1 -> $N2"
 sed -i 's/retention_days = 7/retention_days = 0/' "$DCFG"
 MDRV_DB_CONFIG=$DCFG $BIN daemon run dtest --once >/dev/null 2>&1
-N3=$(ls -1d "$T/dtest/recovery/"*-daemon 2>/dev/null | wc -l)
+N3=$(find "$T/dtest/recovery" -maxdepth 1 -name '*-daemon' | wc -l)
 [ "$N3" = 1 ] && ok "retention prunes old, keeps newest" || bad "retention left $N3 backups"
 # only a dir with its manifest is a backup: one named like a backup
 # without it is neither counted nor pruned; a day-old partial dir is swept
@@ -199,7 +205,7 @@ expect_contains "disk guard skips" "$OUT" "insufficient free"
 sed -i 's/min_free = "9999G"/min_free = 0/' "$DCFG"
 MDRV_DB_CONFIG=$DCFG $BIN daemon run dtest --once >/dev/null 2>&1
 MDRV_DB_CONFIG=$DCFG $BIN daemon run dtest --once >/dev/null 2>&1
-NG=$(ls -1d "$T/dtest/recovery/"*-daemon 2>/dev/null | wc -l)
+NG=$(find "$T/dtest/recovery" -maxdepth 1 -name '*-daemon' | wc -l)
 [ "$NG" = 2 ] && ok "keep=2 caps backups" || bad "keep left $NG backups"
 cat > "$DCFG" << EOF
 [db.bad]
@@ -281,7 +287,6 @@ if command -v curl >/dev/null; then
     curl -s -N -b "$T/jar" "$B/api/events" > "$T/sse-stop.txt" &
     CPID=$!
     sleep 0.5
-    T0=$SECONDS
     kill -TERM $DPID
     STOPPED=no
     for _ in $(seq 1 40); do
@@ -325,7 +330,6 @@ else
 fi
 
 # --- 9. streaming blob put: 120 MiB random file, hash must match sha256sum
-HEAD=$(dirname "$DB")
 BIG=$T/big.bin
 dd if=/dev/urandom of="$BIG" bs=1M count=120 2>/dev/null
 WANT=$(sha256sum "$BIG" | cut -d' ' -f1)
@@ -373,7 +377,7 @@ OUT=$($BIN blob get "$RDB" "$H2" 2>&1); check "rebuild: post-backup blob survive
 $BIN verify "$RDB" >/dev/null 2>&1; check "rebuild: verify clean after" 0 $?
 # a damaged newer backup is skipped for the newest one that verifies
 $BIN backup "$RDB" >/dev/null 2>&1; check "rebuild: third backup" 0 $?
-BK3=$(ls -d "$RDB"/recovery/[0-9]*-offline | tail -1)
+BK3=$(find "$RDB/recovery" -maxdepth 1 -name '[0-9]*-offline' | sort | tail -1)
 printf 'X' | dd of="$BK3/app.db" bs=1 seek=100 conv=notrunc 2>/dev/null
 $BIN verify "$BK3" >/dev/null 2>&1; check "rebuild: damaged newest backup detected" 1 $?
 dd if=/dev/urandom of="$RDB/live/app.db" bs=4096 count=8 conv=notrunc 2>/dev/null
@@ -413,6 +417,7 @@ for _ in $(seq 1 50); do
 done
 [ -n "$SKIPPED" ] && ok "poison entries skipped one by one:$SKIPPED" || bad "no poison entry was skipped"
 expect_contains "engine opens again" "$PROBE" "no blob "
+# shellcheck disable=SC2086  # the keys are one word each
 set -- $SKIPPED
 FIRST=$1
 OUT=$($BIN dump marks "$PDB" --status aborted --limit 500 2>&1); check "dump marks --status aborted" 0 $?

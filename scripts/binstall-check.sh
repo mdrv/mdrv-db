@@ -3,6 +3,7 @@
 # archives the release workflow builds. Both of its templates are rendered for
 # every target of the release matrix and compared with the names the workflow
 # gives the archive and the binary inside it.
+# shellcheck disable=SC2016  # the strings quote the workflow's own $VARIABLES, unexpanded on purpose
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -43,7 +44,8 @@ render() { # template, target, archive suffix, binary extension
   out=${out//\{ binary-ext \}/$4}
   printf '%s' "$out"
 }
-for T in $(grep -o 'target: [a-z0-9_-]*' "$WF" | sed 's/target: //' | sort -u); do
+mapfile -t TARGETS < <(grep -o 'target: [a-z0-9_-]*' "$WF" | sed 's/target: //' | sort -u)
+for T in "${TARGETS[@]}"; do
   case $T in *windows*) S=.zip; X=.exe ;; *) S=.tar.gz; X= ;; esac
   D=mdrv-db-v$V-$T
   [ "$(render "$PKG_URL" "$T" "$S" "$X")" = "$REPO/releases/download/v$V/$D$S" ] \
