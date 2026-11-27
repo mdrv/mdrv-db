@@ -59,6 +59,13 @@ macOS & Linux (x86_64/aarch64):
 curl -fsSL https://github.com/mdrv/mdrv-db/releases/latest/download/install.sh | sh
 ```
 
+Or with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), which fetches the same
+archives for all seven release targets:
+
+```sh
+cargo binstall mdrv-db
+```
+
 Arch Linux (AUR): `mdrv-db`, built from the crates.io release with the pinned toolchain.
 
 Windows (x64, PowerShell):

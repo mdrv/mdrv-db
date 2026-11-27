@@ -80,6 +80,8 @@ jobs:
           [ -n "$R" ] || { echo "rust-toolchain.toml: no channel"; exit 1; }
           P=$(sed -n 's/^[[:space:]]*- uses: dtolnay\/rust-toolchain@\([0-9][0-9.]*\)[[:space:]]*$/\1/p' .github/workflows/release.yml | sort -u)
           [ "$P" = "$R" ] || { echo "toolchain pins in release.yml [$P] != rust-toolchain.toml [$R]"; exit 1; }
+      - name: Check binstall metadata against the archive names
+        run: bash scripts/binstall-check.sh
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
       - name: Build console (embedded via include_dir)
         run: |

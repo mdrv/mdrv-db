@@ -46,3 +46,20 @@ toml = { workspace = true }
 croner = { workspace = true }
 toml_edit = { workspace = true }
 jiff = { workspace = true }
+
+# `cargo binstall mdrv-db` installs the binaries the release workflow builds:
+# each target is archived as mdrv-db-v<version>-<target>.tar.gz (a zip on
+# Windows) holding one directory of the same name with the binary inside.
+# That is also what binstall assumes for a crate hosted on GitHub; the values
+# are written out so they sit next to the zip override below, and so a check
+# can compare them with the release workflow. Building from source is not a
+# fallback: the CLI needs the `turso` feature and the pinned toolchain, and
+# the quick-install repository is a third party that offers neither.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+disabled-strategies = ["quick-install", "compile"]
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"

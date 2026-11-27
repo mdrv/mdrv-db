@@ -31,7 +31,8 @@ run config port="8300" host="127.0.0.1":
       ./target/release/mdrv-db --config {{config}} \
       daemon run --bind {{host}} --port {{port}} --console packages/console/dist
 
-# release readiness: manifests in sync + crates.io packaging dry run
+# release readiness: manifests in sync + binstall metadata + crates.io packaging dry run
 publish-dry:
     scripts/version-check.sh
+    scripts/binstall-check.sh
     cargo publish --dry-run --locked -p mdrv-db
