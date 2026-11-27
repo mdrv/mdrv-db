@@ -1,5 +1,7 @@
 # mdrv-db
 
+[![ci](https://github.com/mdrv/mdrv-db/actions/workflows/ci.yml/badge.svg)](https://github.com/mdrv/mdrv-db/actions/workflows/ci.yml)
+
 > [!CAUTION]
 > **Personal software, maintained for the author only.** The repo is public so
 > the CI and install pipeline have a home, not because it is a supported
@@ -12,24 +14,26 @@
 A multi-layer durable database system: an embeddable Rust engine that wraps a SQL data port
 (Turso/SQLite) and a content-addressed blob store inside a **Fjall durability envelope**.
 Every mutation is journaled WAL-first with a monotonic LSN, applied in one port transaction,
-and marked committed only after the port confirms. Recovery replays committed journal entries
-above the data layer's watermark. Backups, integrity verification, and verbose report logs are
-first-class, all inspectable offline.
+and marked committed only after the port confirms. Recovery replays journal entries above the
+data layer's watermark: committed ones, and ones a crash interrupted before their commit mark.
+When an entry cannot be replayed, recovery stops and names it; skipping one is an explicit
+operator decision (`mdrv-db repair --skip-lsn N`). Backups, integrity verification, and verbose
+report logs are first-class, all inspectable offline.
 
 ## Status
 
-Current release: **v0.6.4**. The data port targets turso 0.8 (feature-gated).
+Current release: **v0.6.4**. The data port is pinned to turso 0.8.4 (feature-gated).
 
-| Piece                                                                      | State                                                                                                       |
-| -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| Engine crate `mdrv_db` (WAL/recovery/blobs/backup/verify/report/rebuild)   | ✅ crash-matrix-proven (`mdrv-db selftest`, 8 fault-injected scenarios)                                     |
-| CLI `mdrv-db` (clap + carapace completion)                                 | ✅ `init` `info` `dump` `config` `verify` `backup` `restore` `rebuild` `checkpoint` `prune` `blob` `daemon` `selftest` `completion` |
-| Fleet config (`~/.config/mdrv-db/config.toml`)                             | ✅ read/check/set via CLI                                                                                   |
-| `@mdrv/db` npm binding (napi; streaming blobs, deleteBlob)                 | ✅ published: linux x64/arm64 (gnu), darwin x64/arm64, win32-x64; musl ships as static CLI tarballs only     |
-| `@mdrv/db-config` + `@mdrv/db-events` (outbox + `/events` + consumer)      | ✅ published                                                                                                |
-| `daemon run` / `status` / `install` (scheduler: backup, verify, retention) | ✅ shipped                                                                                                  |
-| Admin REST + SSE + embedded console (`packages/console`)                   | ✅ shipped (read-mostly + backup-now/prune; restore stays CLI)                                              |
-| Platforms                                                                  | ✅ linux (battle-tested) · ✅ darwin + windows (verified 0.6.1) · 🧪 android aarch64 (compile-verified)     |
+| Piece | State |
+| --- | --- |
+| Engine crate `mdrv_db` (WAL/recovery/blobs/backup/verify/report/rebuild) | ✅ crash-matrix-proven (`mdrv-db selftest`, 8 fault-injected scenarios) |
+| CLI `mdrv-db` (clap + carapace completion) | ✅ `init` `info` `dump` `config` `verify` `repair` `backup` `restore` `rebuild` `checkpoint` `prune` `blob` `daemon` `selftest` `completion` |
+| Fleet config (`~/.config/mdrv-db/config.toml`) | ✅ read/check/set via CLI |
+| `@mdrv/db` npm binding (napi; async open, streaming blobs, streaming BLAKE3) | ✅ published: linux x64/arm64 (gnu), darwin x64/arm64, win32-x64; musl ships as static CLI tarballs only |
+| `@mdrv/db-config` + `@mdrv/db-events` (outbox + `/events` + consumer) | ✅ published |
+| `daemon run` / `status` / `install` (scheduler: backup, retention) | ✅ shipped; stops on SIGINT or SIGTERM |
+| Admin REST + SSE + embedded console (`packages/console`) | ✅ shipped (read-mostly + backup-now/prune; restore stays CLI) |
+| Platforms | ✅ linux (battle-tested) · ✅ darwin + windows (verified 0.6.1) · 🧪 android aarch64 (compile-verified) |
 
 ## Layout (per-database)
 
@@ -41,6 +45,10 @@ Current release: **v0.6.4**. The data port targets turso 0.8 (feature-gated).
 ```
 
 `live` is single-owner (fjall + turso file locks); `recovery` is safe to sync offsite.
+On unix the data dir, every backup and the daemon state are owner-only (`0700` dirs, `0600`
+state and manifest files). A backup holds exactly `manifest.json`, `app.db`, `fjall/` and
+`blobs/`, and appears under its final name only once it is complete (it is built as
+`.<name>.partial` beside it and renamed; a failed backup leaves nothing behind).
 Dumps/inspection never touch `live` while an app owns it; work on `recovery` copies.
 
 ## Install (prebuilt)
@@ -50,6 +58,8 @@ macOS & Linux (x86_64/aarch64):
 ```sh
 curl -fsSL https://github.com/mdrv/mdrv-db/releases/latest/download/install.sh | sh
 ```
+
+Arch Linux (AUR): `mdrv-db`, built from the crates.io release with the pinned toolchain.
 
 Windows (x64, PowerShell):
 
@@ -80,6 +90,10 @@ the pin passed by hand; the AUR package already does this:
 cargo +1.99.1 install mdrv-db --locked --features turso
 ```
 
+`Cargo.toml` pins `turso` to exactly `=0.8.4` for the same reason: a newer 0.8.x
+could break the build on a different compiler, and cargo cannot express the
+toolchain bound.
+
 ## Shell completion (carapace)
 
 ```bash
@@ -89,32 +103,39 @@ mdrv-db completion install
 ## CLI
 
 ```bash
-mdrv-db init ~/.local/share/mdrv-db/app.example.id            # create live/ + recovery/
+mdrv-db init ~/.local/share/mdrv-db/app.example.id            # create live/ + recovery/ (owner-only)
 mdrv-db info ~/.local/share/mdrv-db/app.example.id                   # keyspace sizes, applied_lsn, blobs
 mdrv-db dump wal ~/.local/share/mdrv-db/app.example.id \
     --since '2026-09-10 04:50' --filter 'register' --status committed --reverse
 mdrv-db dump report ~/.local/share/mdrv-db/app.example.id --level 3 --limit 50
 mdrv-db config --check                           # fleet sanity (missing live/fjall etc.)
-mdrv-db config --set 'db.app.durability="per-write"'
+mdrv-db config --set 'db.app.title=Main app database'   # typed: TOML values as typed, the rest verbatim
 mdrv-db verify ~/.local/share/mdrv-db/app.example.id                 # WAL hashes, blob re-hash, PRAGMA integrity
 mdrv-db backup ~/.local/share/mdrv-db/app.example.id                 # → recovery/<ts>-offline + manifest (blake3)
 mdrv-db restore ~/.local/share/mdrv-db/app.example.id/recovery/<ts>-offline ~/.local/share/mdrv-db/app.example.id
 mdrv-db rebuild ~/.local/share/mdrv-db/app.example.id                # swap a corrupt app.db for the newest backup, keep the journal
+mdrv-db repair ~/.local/share/mdrv-db/app.example.id --skip-lsn 128  # never replay entry 128 again (its write is lost)
 mdrv-db checkpoint ~/.local/share/mdrv-db/app.example.id --compact   # prune WAL ≤ applied_lsn (+ major compact)
 mdrv-db blob put ~/.local/share/mdrv-db/app.example.id big.bin       # streaming CAS upload (dedup by sha256)
 mdrv-db daemon run --once                            # run every scheduled job now, then exit
 mdrv-db daemon run                                   # scheduler + admin REST + console on 127.0.0.1:8300
 mdrv-db daemon run --port 8301 --console ./dist      # flags override config/defaults
 mdrv-db daemon status                                # per-slug last/next run, result, backups (add --json for scripts)
-mdrv-db daemon install                               # systemd --user unit for `daemon run`
+mdrv-db daemon install                               # print the systemd --user steps for `daemon run`
 mdrv-db selftest                                     # 8 fault-injected crash scenarios; PASS = durability holds
 mdrv-db completion install                           # carapace spec for shell completions
 mdrv-db serve                                        # stub (exits 1): the admin REST + console live in `daemon run`
 ```
 
 `dump` runs fully offline (stopped owner or `recovery` copy); `verify|backup|restore|
-rebuild|checkpoint|prune` open the engine; run them while the owning app is stopped (the file lock
-enforces this loudly, never silently). Exit code `2` from `dump` = decode warnings.
+rebuild|checkpoint|prune|repair` open the engine; run them while the owning app is stopped (the
+file lock enforces this loudly, never silently). Exit code `2` from `dump` = decode warnings.
+
+Recovery halts on the first journal entry it cannot replay and names it (exit 1). Fix the
+cause if you can; `repair --skip-lsn N` is the way past an entry that is beyond saving: it
+marks the entry Aborted, so it is never replayed and its write is lost by decision. Without
+`--skip-lsn` the command refuses (exit 2). An LSN that is already applied or unknown is
+reported as not skipped (exit 1); one an earlier repair skipped is left as it is (exit 0).
 
 ## Fleet config
 
@@ -123,10 +144,6 @@ Linux, `%APPDATA%\mdrv-db\config.toml` on Windows, `~/Library/Application
 Support/mdrv-db/config.toml` on macOS.
 
 ```toml
-[defaults] # reserved: read by nothing today
-durability = "per-write" # display label only; the engine's fsync setting is the owning app's (fsyncEachWrite)
-verify = "weekly"
-
 [sched]
 data_root = "~/.local/share/mdrv-db"
 
@@ -159,14 +176,52 @@ admins = ["alice"]
 Envelope knobs are generic fleet-wide; `[db.<slug>.<app>]` subtables belong to
 the owning app and are ignored by the CLI and daemon.
 
+Older files may carry a `[defaults]` section (`durability`, `verify`), and a per-slug
+`durability` or `verify`. Nothing routes those into an engine: the fsync setting is the owning
+app's call (`fsyncEachWrite` on the `MdrvDb` constructor, on by default), and every backup job
+verifies its own backup. `durability` is a label for `mdrv-db config` output, nothing more.
+
 `title`, `description`, and `labels` are editable from the console (PATCH
 `/api/slugs/{slug}/meta`) or `mdrv-db config --set 'db.app.title=...'`;
 edits go through `toml_edit` so comments and formatting in the file survive.
+A `--set` value is typed when it parses as TOML (`14`, `1.5`, `true`, `"30 3 * * *"`,
+`["a", "b"]`), a bracketed list of bare words (`[school, generation 2026]`) is an array of
+strings, anything else is stored verbatim as a string.
 
 Fleet display order: the console lists slugs by `order = N` (ascending),
 then the rest alphabetically. The console's move buttons (or PATCH
 `/api/fleet/order` with `{slug, direction}`) rewrite ranks densely via
 `toml_edit`; slugs without an `order` key stay unranked at the bottom.
+
+## Guarantees (as shipped)
+
+| Area | Guaranteed | Not guaranteed |
+| --- | --- | --- |
+| Write | One `execute` = one journal batch, one port transaction, then the commit mark. With fsync on (default) the journal and staged blobs are fsynced before the port transaction runs. | With fsync off a write is crash-safe (process kill) but not power-loss safe. The port's own WAL settings are the engine's defaults. |
+| Recovery | Entries above the watermark are replayed: committed ones and ones interrupted before their commit mark. The first entry that cannot be replayed stops recovery and is named. | Recovery never skips on its own. `repair --skip-lsn N` loses that entry's write, by operator decision. |
+| Blobs | Content-addressed (sha256). Staged first, promoted at commit; content missing at that moment is reported (`blob.promote.missing`), never ignored. `BlobDrop` deletes after the commit. | An orphan blob (no journal entry references it any more, e.g. after a checkpoint) is neither reported nor removed by `verify`. |
+| Idempotency | A repeated `idem_key` within 24 h returns the first response and writes nothing. A failed attempt does not count: the key is executed again. | After 24 h the key executes again. |
+| Reads | `query()` takes one `SELECT` or `VALUES` statement, bare or behind `WITH`. Anything else is a usage error. | The gate is lexical (comments and literals are parsed; nothing is executed). The port itself has no read-only mode on turso 0.8.x. |
+| Backup | A consistent copy: port snapshot, journal copied key by key, every blob as an independent file, a manifest of blake3 digests. Published whole by a rename after the manifest is fsynced. | Not incremental: every blob is copied every time. To another filesystem the blob copy runs under the write lock (writes wait). Not encrypted; the manifest proves integrity, not authenticity. |
+| Concurrency | One owner per data dir (file lock). In the npm addon reads do not queue behind a backup or a verify. | No multi-process or multi-writer access. |
+| Report | Every open, backup, skip and loss leaves an entry (`mdrv-db dump report`). | The report keyspace is capped (64 MB, 30 days): old entries go. `reportExport` returns the oldest `limit` entries. |
+
+## Known limitations
+
+- `mdrv-db serve` is a stub; the admin REST API and console live in `daemon run`.
+- `query()` is read-only by inspection of the statement text, not by the port.
+- No encryption at rest, in backups, or in the report log.
+- The npm addon has no musl build (the loader says so); nothing is built from source.
+- Backups are full copies; a large blob store makes each one expensive.
+- A skipped journal entry (`repair --skip-lsn`) is gone for good.
+- `daemon install` prints the systemd steps instead of running them, and is Linux-only.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for the support policy and how to report. In short: the
+daemon binds `127.0.0.1` unless told otherwise, wants `MDRV_DB_ADMIN_TOKEN` (it prints an
+ephemeral one when unset), sessions last seven days, and the workflows run with read-only
+permissions except for the release job.
 
 ## Migrating a legacy (flat) layout
 
@@ -182,7 +237,7 @@ mdrv-db restore /tmp/mig ~/.local/share/mdrv-db/<slug> # writes the nested layou
 ## Roadmap
 
 - **Daemon (done)**: `mdrv-db daemon run|status|install`: per-slug cron from
-  `[db.<slug>.backup]`; each job = backup → verify → checkpoint → retention prune
+  `[db.<slug>.backup]`; each job = backup → verify that backup → checkpoint → retention prune
   (newest always kept); a running owner is a clean skip, retried next occurrence.
   Server mode adds the admin REST + SSE (`/api/*`, cookie auth via `POST /login`,
   `MDRV_DB_ADMIN_TOKEN`) and serves the embedded console; host/port overridable via
@@ -190,7 +245,8 @@ mdrv-db restore /tmp/mig ~/.local/share/mdrv-db/<slug> # writes the nested layou
   unauthenticated liveness probe; `GET /api/version` (authed) reports the binary
   version. Console scope: fleet dashboard, backup browser, report viewer, backup-now +
   prune (restore stays CLI), live `job.started`/`job.finished` badges via SSE.
-  Retention: `retention_days` and/or `keep = N` (newest always kept); the disk guard
-  skips a job when the backup volume has less free space than `min_free` (default
-  1 GiB, `0` disables). A skip is surfaced in status/SSE; nothing is ever auto-deleted.
+  It stops on SIGINT or SIGTERM and lets a running job finish. Retention: `retention_days`
+  and/or `keep = N` (newest always kept); the disk guard skips a job when the backup volume
+  has less free space than `min_free` (default 1 GiB, `0` disables). A skip is surfaced in
+  status/SSE; nothing is ever auto-deleted.
 - releases: bump manifests, commit, tag `vX.Y.Z` (CI publishes crates.io + npm + AUR).

@@ -1,4 +1,4 @@
-//! mdrv-db CLI — fleet control for mdrv databases (v2).
+//! mdrv-db CLI — fleet control for mdrv-db databases.
 //!
 //! Layout per database: <data-dir>/live (owned engine: fjall/, app.db,
 //! blobs/) + <data-dir>/recovery (backup output; rsync target).

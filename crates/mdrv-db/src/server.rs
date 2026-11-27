@@ -1,6 +1,6 @@
 //! Admin REST + SSE + console serving for `mdrv-db daemon run`.
 //!
-//! Contract (v1):
+//! Contract:
 //!   POST /login {token}            -> HttpOnly SameSite=Strict session cookie
 //!   POST /logout                   -> clears the session
 //!   GET  /api/status               -> fleet snapshot (per-slug state + backups)

@@ -1,4 +1,4 @@
-//! mdrv-db — multi-layer durable recovery vault (v2).
+//! mdrv-db — multi-layer durable recovery vault.
 //!
 //! Fjall is the outermost layer: every mutation is journaled WAL-first
 //! (`wal` + `marks` keyspaces), applied to the data layer through a
@@ -35,8 +35,8 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Data dir root for an engine: `<root>/live` when the v2 fleet layout
-/// exists, otherwise the root itself (flat layout, v1-compatible).
+/// Data dir root for an engine: `<root>/live` when the fleet layout
+/// exists, otherwise the root itself (the older flat layout).
 pub fn live_dir(root: &std::path::Path) -> std::path::PathBuf {
     let live = root.join("live");
     if live.is_dir() {

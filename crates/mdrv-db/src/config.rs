@@ -445,25 +445,25 @@ mod tests {
         "[fleet]\n",
         "data_dir = \"/db\"\n",
         "\n",
-        "# ap26 is the busiest\n",
-        "[db.ap26]\n",
-        "name = \"ap26\"\n",
+        "# app1 is the busiest\n",
+        "[db.app1]\n",
+        "name = \"app1\"\n",
     );
 
     #[test]
     fn set_preserves_comments_and_formatting() {
-        let out = apply_set(SAMPLE, "db.ap26.title", "AP tracker").expect("set");
+        let out = apply_set(SAMPLE, "db.app1.title", "App tracker").expect("set");
         assert!(out.contains("# fleet header"));
-        assert!(out.contains("# ap26 is the busiest"));
-        assert!(out.contains("title = \"AP tracker\""));
-        assert!(out.contains("name = \"ap26\""));
+        assert!(out.contains("# app1 is the busiest"));
+        assert!(out.contains("title = \"App tracker\""));
+        assert!(out.contains("name = \"app1\""));
     }
 
     #[test]
     fn set_creates_nested_tables_and_arrays() {
-        let out = apply_set(SAMPLE, "db.ko26.labels", "[active, students]").expect("set");
+        let out = apply_set(SAMPLE, "db.app2.labels", "[active, students]").expect("set");
         assert!(out.contains("labels = [\"active\", \"students\"]"));
-        let out = apply_set(&out, "db.ko26.retention_days", "14").expect("set2");
+        let out = apply_set(&out, "db.app2.retention_days", "14").expect("set2");
         assert!(out.contains("retention_days = 14"));
     }
 
@@ -475,16 +475,16 @@ mod tests {
         std::fs::write(&p, SAMPLE).expect("write");
         set_slug_meta(
             &p,
-            "ap26",
-            Some("AP tracker"),
+            "app1",
+            Some("App tracker"),
             Some("weekly"),
             Some(&["s".into()]),
         )
         .expect("set meta");
         let text = std::fs::read_to_string(&p).expect("read");
-        assert!(text.contains("# ap26 is the busiest"));
-        assert!(text.contains("title = \"AP tracker\""));
-        set_slug_meta(&p, "ap26", None, None, None).expect("clear meta");
+        assert!(text.contains("# app1 is the busiest"));
+        assert!(text.contains("title = \"App tracker\""));
+        set_slug_meta(&p, "app1", None, None, None).expect("clear meta");
         let text = std::fs::read_to_string(&p).expect("read2");
         assert!(!text.contains("title"));
     }
@@ -495,28 +495,28 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         let p = dir.join("orders.toml");
         std::fs::write(&p, SAMPLE).expect("write");
-        set_slug_orders(&p, &[("wa26".into(), 0), ("ap26".into(), 1)]).expect("set orders");
+        set_slug_orders(&p, &[("app3".into(), 0), ("app1".into(), 1)]).expect("set orders");
         let text = std::fs::read_to_string(&p).expect("read");
-        assert!(text.contains("# ap26 is the busiest"));
+        assert!(text.contains("# app1 is the busiest"));
         assert!(text.contains("order = 1"));
         assert!(text.contains("order = 0"));
     }
     #[test]
     fn set_takes_toml_values_typed_and_bare_words_as_text() {
-        let out = apply_set(SAMPLE, "db.ap26.limit", "1.5").expect("set");
+        let out = apply_set(SAMPLE, "db.app1.limit", "1.5").expect("set");
         assert!(out.contains("limit = 1.5"));
-        let out = apply_set(&out, "db.ap26.cron", "\"30 3 * * *\"").expect("set");
+        let out = apply_set(&out, "db.app1.cron", "\"30 3 * * *\"").expect("set");
         assert!(out.contains("cron = \"30 3 * * *\""));
         // the same text bare is not a TOML value: kept verbatim, as a string
-        let out = apply_set(&out, "db.ap26.cron", "30 3 * * *").expect("set");
+        let out = apply_set(&out, "db.app1.cron", "30 3 * * *").expect("set");
         assert!(out.contains("cron = \"30 3 * * *\""));
         let out =
-            apply_set(&out, "db.ap26.labels", "[\"school\", \"generation 2026\"]").expect("set");
+            apply_set(&out, "db.app1.labels", "[\"school\", \"generation 2026\"]").expect("set");
         assert!(out.contains("labels = [\"school\", \"generation 2026\"]"));
         // a bracketed list of bare words is an array of strings too
-        let out = apply_set(&out, "db.ap26.tags", "[school, generation 2026]").expect("set");
+        let out = apply_set(&out, "db.app1.tags", "[school, generation 2026]").expect("set");
         assert!(out.contains("tags = [\"school\", \"generation 2026\"]"));
-        let out = apply_set(&out, "db.ap26.flag", "false").expect("set");
+        let out = apply_set(&out, "db.app1.flag", "false").expect("set");
         assert!(out.contains("flag = false"));
     }
 
