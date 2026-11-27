@@ -79,6 +79,12 @@ pub struct RecoveryReport {
     /// lifecycle records finished by this open (crash between apply and mark)
     #[serde(default)]
     pub completed: u64,
+    /// idempotency records dropped at open (past TTL or malformed)
+    #[serde(default)]
+    pub idem_expired: u64,
+    /// expiry-index entries created at open (dirs written before the index)
+    #[serde(default)]
+    pub idem_indexed: u64,
 }
 
 pub struct Engine {
@@ -86,6 +92,10 @@ pub struct Engine {
     pub(crate) wal: Keyspace,
     pub(crate) marks: Keyspace,
     pub(crate) idem: Keyspace,
+    /// Expiry index for `idem`: key = [journal ts ms, order-preserving][idem
+    /// key], value empty. Sorted by time, so the TTL sweep reads only the
+    /// expired prefix instead of sampling the keyspace.
+    pub(crate) idem_exp: Keyspace,
     pub(crate) report: Keyspace,
     pub(crate) meta: Keyspace,
     pub(crate) port: Box<dyn DataPort>,
@@ -107,10 +117,46 @@ pub struct Engine {
 const META_APPLIED: &str = "applied_lsn"; // mirror of port watermark (info only)
 const META_CHECKPOINT: &str = "checkpoint_lsn";
 const META_NAME: &str = "db_name";
+/// set once every idem record has an expiry-index entry
+const META_IDEM_INDEX: &str = "idem_indexed";
 // idempotency-cache records older than this are pruneable garbage (weak delete)
 const IDEM_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const IDEM_SWEEP_MASK: u64 = 255; // every 256 executes
-const IDEM_SWEEP_BUDGET: usize = 256;
+/// Deletions per sweep: twice what 256 executes can add, so the sweep always
+/// out-runs arrivals whatever the keys look like.
+const IDEM_SWEEP_BUDGET: usize = 512;
+/// idem record = [state][lsn be8][journal ts ms be8][response...]
+const IDEM_REC_LEN: usize = 17;
+
+/// idem record bytes (see `IDEM_REC_LEN`).
+pub(crate) fn idem_rec(state: u8, lsn: u64, ts_ms: i64, response: &[u8]) -> Vec<u8> {
+    let mut rec = Vec::with_capacity(IDEM_REC_LEN + response.len());
+    rec.push(state);
+    rec.extend_from_slice(&lsn.to_be_bytes());
+    rec.extend_from_slice(&ts_ms.to_be_bytes());
+    rec.extend_from_slice(response);
+    rec
+}
+
+/// Journal timestamp carried by an idem record; None for a malformed one.
+pub(crate) fn idem_rec_ts(rec: &[u8]) -> Option<i64> {
+    rec.get(9..IDEM_REC_LEN)
+        .map(|b| i64::from_be_bytes(b.try_into().expect("8-byte ts")))
+}
+
+/// Expiry-index key: time first, then the idem key. The sign flip keeps the
+/// unsigned byte order equal to the signed ms order.
+pub(crate) fn idem_exp_key(ts_ms: i64, key: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(8 + key.len());
+    k.extend_from_slice(&(ts_ms as u64 ^ (1u64 << 63)).to_be_bytes());
+    k.extend_from_slice(key);
+    k
+}
+
+/// Timestamp encoded in an expiry-index key.
+fn idem_exp_key_ts(k: &[u8]) -> i64 {
+    i64::from_be_bytes(k[..8].try_into().expect("8-byte ts")) ^ (1i64 << 63)
+}
 
 impl Engine {
     /// Open (or create) a data dir, then run recovery-on-open.
@@ -129,6 +175,7 @@ impl Engine {
         let wal = db.keyspace("wal", KeyspaceCreateOptions::default)?;
         let marks = db.keyspace("marks", KeyspaceCreateOptions::default)?;
         let idem = db.keyspace("idem", KeyspaceCreateOptions::default)?;
+        let idem_exp = db.keyspace("idem_exp", KeyspaceCreateOptions::default)?;
         let report = db.keyspace("report", || {
             KeyspaceCreateOptions::default()
                 .compaction_strategy(std::sync::Arc::new(Fifo::new(64_000_000, Some(2_592_000))))
@@ -167,6 +214,7 @@ impl Engine {
             wal,
             marks,
             idem,
+            idem_exp,
             report,
             meta,
             port,
@@ -206,22 +254,39 @@ impl Engine {
             .lock()
             .map_err(|_| MdrvDbError::Usage("engine write lock poisoned".into()))?;
 
-        // idempotency replay
+        // idempotency replay. Only a Completed record inside its TTL is
+        // replayed. Anything else (Aborted, a failed attempt still marked
+        // Processing, expired, malformed) re-executes and replaces the
+        // record; `idem_prev` carries the old one so its index entry goes
+        // away in the same atomic batch.
+        let mut idem_prev = None;
         if let Some(key) = &req.idem_key {
             if let Some(v) = self.idem.get(key.as_bytes())? {
-                if v.first() == Some(&2u8) {
-                    // Completed: {2, lsn be u64, ts_ms be u64, response str}
-                    if v.len() < 17 {
-                        return Err(MdrvDbError::Corrupt("truncated idem record".into()));
+                match (v.first().copied(), idem_rec_ts(&v)) {
+                    (_, None) => {
+                        // junk under a real idempotency key: replace it
+                        let _ = self.report(
+                            2,
+                            "idem.record.dropped",
+                            Some(json!({ "reason": "malformed" })),
+                        );
                     }
-                    let resp = String::from_utf8_lossy(&v[17..]).into_owned();
-                    return Ok(ExecuteOutcome {
-                        lsn: u64::from_be_bytes(v[1..9].try_into().unwrap_or([0; 8])),
-                        rows_changed: 0,
-                        replayed_from_cache: true,
-                        response: Some(resp),
-                    });
+                    (Some(2), Some(ts)) if ts >= now_ms() - IDEM_TTL_MS => {
+                        let resp = String::from_utf8_lossy(&v[IDEM_REC_LEN..]).into_owned();
+                        return Ok(ExecuteOutcome {
+                            lsn: u64::from_be_bytes(v[1..9].try_into().unwrap_or([0; 8])),
+                            rows_changed: 0,
+                            replayed_from_cache: true,
+                            response: Some(resp),
+                        });
+                    }
+                    (Some(2), Some(_)) => {
+                        // the key is past its TTL: its window has closed
+                        let _ = self.report(1, "idem.replay.expired", Some(json!({})));
+                    }
+                    _ => {} // Processing / Aborted: the earlier attempt failed
                 }
+                idem_prev = Some(v);
             }
         }
 
@@ -268,10 +333,27 @@ impl Engine {
         mark_pending.extend_from_slice(&hash8.as_bytes()[..8]);
         b.insert(&self.marks, lsn.to_be_bytes(), mark_pending.as_slice());
         if let Some(key) = &req.idem_key {
-            let mut rec = vec![1u8]; // Processing
-            rec.extend_from_slice(&lsn.to_be_bytes());
-            rec.extend_from_slice(&now_ms().to_be_bytes());
-            b.insert(&self.idem, key.as_bytes(), rec);
+            // One timestamp for every state this record goes through: the
+            // expiry-index key embeds it, so it must never move.
+            b.insert(
+                &self.idem,
+                key.as_bytes(),
+                idem_rec(1, lsn, entry.issued_at, &[]),
+            );
+            b.insert(
+                &self.idem_exp,
+                idem_exp_key(entry.issued_at, key.as_bytes()),
+                Vec::<u8>::new(),
+            );
+            // the record being replaced (failed attempt, expired, malformed).
+            // A retry in the same millisecond lands on the same index key,
+            // which the insert above already owns: a remove after it would
+            // win and leave the new record unindexed.
+            if let Some(old_ts) = idem_prev.as_deref().and_then(idem_rec_ts) {
+                if old_ts != entry.issued_at {
+                    b.remove(&self.idem_exp, idem_exp_key(old_ts, key.as_bytes()));
+                }
+            }
         }
         b.commit()?;
 
@@ -303,11 +385,14 @@ impl Engine {
                 mark_committed.extend_from_slice(&hash8.as_bytes()[..8]);
                 b.insert(&self.marks, lsn.to_be_bytes(), mark_committed.as_slice());
                 if let Some(key) = &req.idem_key {
-                    let mut rec = vec![2u8];
-                    rec.extend_from_slice(&lsn.to_be_bytes());
-                    rec.extend_from_slice(&now_ms().to_be_bytes());
-                    rec.extend_from_slice(req.response.unwrap_or_default().as_bytes());
-                    b.insert(&self.idem, key.as_bytes(), rec);
+                    // Same ts as the Processing record, so the index entry
+                    // written above stays valid and needs no rewrite.
+                    let resp = req.response.as_deref().unwrap_or_default();
+                    b.insert(
+                        &self.idem,
+                        key.as_bytes(),
+                        idem_rec(2, lsn, entry.issued_at, resp.as_bytes()),
+                    );
                 }
                 b.commit()?;
                 self.applied.store(lsn, Ordering::SeqCst);
@@ -329,9 +414,9 @@ impl Engine {
                         }
                     }
                 }
-                // 6. opportunistic idempotency-cache expiry (bounded, sampled)
+                // 6. opportunistic idempotency-cache expiry (bounded)
                 if self.idem_sweeps.fetch_add(1, Ordering::SeqCst) & IDEM_SWEEP_MASK == 0 {
-                    self.idem_sweep(now_ms(), lsn);
+                    self.idem_sweep(now_ms());
                 }
                 Ok(ExecuteOutcome {
                     lsn,
@@ -347,6 +432,15 @@ impl Engine {
                 mark_aborted.push(MARK_ABORTED);
                 mark_aborted.extend_from_slice(&hash8.as_bytes()[..8]);
                 b.insert(&self.marks, lsn.to_be_bytes(), mark_aborted.as_slice());
+                // terminal Aborted for the idem record too (same batch), so
+                // recovery stops re-deciding it on every open
+                if let Some(key) = &req.idem_key {
+                    b.insert(
+                        &self.idem,
+                        key.as_bytes(),
+                        idem_rec(3, lsn, entry.issued_at, &[]),
+                    );
+                }
                 b.commit()?;
                 // aborted ops never replay; their staged blobs stay for the
                 // guarded staging sweep (delete-on-abort destroyed data).
@@ -455,42 +549,52 @@ impl Engine {
         Ok(existed)
     }
 
-    /// Bounded TTL sweep of the idempotency cache. Samples one 1/256 slice
-    /// of the keyspace (random-ish prefix from time^lsn) so cost is O(budget)
-    /// regardless of cache size; weak deletes — consumed-once records.
-    fn idem_sweep(&self, now_ms: i64, lsn: u64) {
-        let cutoff = now_ms - IDEM_TTL_MS;
-        let salt = (now_ms as u64 ^ lsn) as u8;
-        let lo = vec![salt];
-        let hi = if salt == 255 {
-            vec![salt, 0]
-        } else {
-            vec![salt + 1]
-        };
+    /// Bounded TTL sweep of the idempotency cache, driven by the expiry
+    /// index: reads the oldest index entries up to the cutoff, so the cost
+    /// is O(expired) and every record is reachable whatever its key looks
+    /// like. Weak deletes: consumed-once records. An index entry whose
+    /// timestamp no longer matches its record describes a record that a
+    /// re-execution replaced: drop the entry, keep the record.
+    /// Returns (records pruned, stale index entries dropped).
+    pub(crate) fn idem_sweep(&self, now_ms: i64) -> (usize, usize) {
+        let cutoff = idem_exp_key(now_ms - IDEM_TTL_MS, &[]);
         let mut b = self.db.batch();
-        let mut pruned = 0usize;
-        for kv in self.idem.range(lo..hi) {
-            if pruned >= IDEM_SWEEP_BUDGET {
+        let (mut pruned, mut stale) = (0usize, 0usize);
+        for kv in self.idem_exp.range::<Vec<u8>, _>(..cutoff) {
+            if pruned + stale >= IDEM_SWEEP_BUDGET {
                 break;
             }
-            let Ok((k, v)) = kv.into_inner() else {
+            let Ok((k, _)) = kv.into_inner() else {
                 continue;
             };
-            // rec = [state][lsn be8][ts be8][response...]; short = malformed
-            let expired = v.len() < 17
-                || i64::from_be_bytes(v[9..17].try_into().expect("8-byte ts")) < cutoff;
-            if expired {
-                b.remove_weak(&self.idem, k.as_slice());
-                pruned += 1;
+            if k.len() < 8 {
+                b.remove(&self.idem_exp, k.as_slice());
+                stale += 1;
+                continue;
+            }
+            let ts = idem_exp_key_ts(&k);
+            match self.idem.get(&k[8..]) {
+                // the entry describes the live record, and it is expired
+                Ok(Some(rec)) if idem_rec_ts(&rec) == Some(ts) => {
+                    b.remove_weak(&self.idem, &k[8..]);
+                    b.remove(&self.idem_exp, k.as_slice());
+                    pruned += 1;
+                }
+                Ok(_) => {
+                    b.remove(&self.idem_exp, k.as_slice());
+                    stale += 1;
+                }
+                Err(_) => break, // I/O trouble: stop, retry on a later sweep
             }
         }
-        if pruned > 0 && b.commit().is_ok() {
+        if pruned + stale > 0 && b.commit().is_ok() && pruned > 0 {
             let _ = self.report(
                 20,
                 "idem.prune",
-                Some(serde_json::json!({"pruned": pruned})),
+                Some(json!({ "pruned": pruned, "stale": stale })),
             );
         }
+        (pruned, stale)
     }
 
     /// Read-only SELECT path. Rejects anything that is not a SELECT.
@@ -620,19 +724,41 @@ impl Engine {
         b.insert(&self.meta, META_APPLIED, applied_after.to_string());
         b.commit()?;
 
-        // finish idempotency records left in Processing by the crash
-        // window: commit-side records become Completed, aborted ones become
-        // terminal-Aborted (state 3) so a retry re-executes but recovery
-        // stops re-deciding their fate on every open.
+        // Idempotency records, one pass over the keyspace:
+        //  - malformed or past the TTL: drop (record + index entry)
+        //  - Processing (crash window): finish as Completed, or terminal
+        //    Aborted (state 3) so a retry re-executes but recovery stops
+        //    re-deciding the record's fate on every open. The journal-time
+        //    ts is kept: the expiry index is keyed by it.
+        //  - every surviving record is indexed, unless this dir already
+        //    carries a complete index (dirs written before the index
+        //    existed do not)
+        let indexed_before = self.meta.get(META_IDEM_INDEX)?.is_some();
+        let ttl_floor = now_ms() - IDEM_TTL_MS;
+        let (mut idem_expired, mut idem_indexed) = (0u64, 0u64);
         let mut b2 = self.db.batch();
         for kv in self.idem.range::<Vec<u8>, _>(..) {
             let (k, v) = kv.into_inner()?;
-            if v.first() != Some(&1u8) {
-                continue;
-            }
-            if v.len() < 17 {
+            let Some(ts) = idem_rec_ts(&v) else {
                 // corrupt junk: weak-delete, consumed-once garbage
                 b2.remove_weak(&self.idem, k.as_slice());
+                idem_expired += 1;
+                continue;
+            };
+            if ts < ttl_floor {
+                b2.remove_weak(&self.idem, k.as_slice());
+                b2.remove(&self.idem_exp, idem_exp_key(ts, &k));
+                idem_expired += 1;
+                continue;
+            }
+            if !indexed_before {
+                let exp_key = idem_exp_key(ts, &k);
+                if self.idem_exp.get(exp_key.as_slice())?.is_none() {
+                    b2.insert(&self.idem_exp, exp_key, Vec::<u8>::new());
+                    idem_indexed += 1;
+                }
+            }
+            if v.first() != Some(&1u8) {
                 continue;
             }
             let lsn = u64::from_be_bytes(v[1..9].try_into().expect("8-byte slice"));
@@ -645,11 +771,11 @@ impl Engine {
                 _ => 2u8,
             };
             if lsn <= applied_after || state == 3 {
-                let mut rec = vec![state];
-                rec.extend_from_slice(&lsn.to_be_bytes());
-                rec.extend_from_slice(&now_ms().to_be_bytes());
-                b2.insert(&self.idem, k.as_slice(), rec.as_slice());
+                b2.insert(&self.idem, k.as_slice(), idem_rec(state, lsn, ts, &[]));
             }
+        }
+        if !indexed_before {
+            b2.insert(&self.meta, META_IDEM_INDEX, "1");
         }
         b2.commit()?;
 
@@ -660,6 +786,8 @@ impl Engine {
             skipped_aborted: aborted,
             wall_ms: started.elapsed().as_millis() as i64,
             completed,
+            idem_expired,
+            idem_indexed,
         })
     }
 

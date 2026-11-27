@@ -470,4 +470,325 @@ mod tests {
         e.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // -- idempotency cache: TTL, expiry index, sweep -------------------------
+
+    const TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+    fn idem_exec(key: &str, response: &str, id: i64) -> MutateRequest {
+        MutateRequest {
+            actor: "test".into(),
+            ops: vec![sql_upsert(id)],
+            idem_key: Some(key.into()),
+            response: Some(response.into()),
+        }
+    }
+
+    fn idem_record(e: &Engine, key: &[u8]) -> Vec<u8> {
+        e.idem.get(key).expect("get").expect("idem record").to_vec()
+    }
+
+    /// Write an idem record straight into the keyspaces, bypassing execute:
+    /// how a test ages a record or mimics a dir written before the expiry
+    /// index existed (`indexed = false`). Returns the planted ts.
+    fn plant(e: &Engine, key: &[u8], state: u8, age_ms: i64, indexed: bool) -> i64 {
+        let ts = crate::now_ms() - age_ms;
+        e.idem
+            .insert(key, crate::engine::idem_rec(state, 1, ts, b""))
+            .expect("plant record");
+        if indexed {
+            e.idem_exp
+                .insert(crate::engine::idem_exp_key(ts, key), Vec::<u8>::new())
+                .expect("plant index entry");
+        }
+        ts
+    }
+
+    fn idem_count(e: &Engine) -> usize {
+        e.idem.range::<Vec<u8>, _>(..).count()
+    }
+
+    fn exp_count(e: &Engine) -> usize {
+        e.idem_exp.range::<Vec<u8>, _>(..).count()
+    }
+
+    fn reopen(dir: &std::path::Path, name: &str) -> Engine {
+        let port = TursoPort::open(dir.join("app.db")).expect("reopen port");
+        Engine::open(dir, name, Box::new(port), EngineConfig::default()).expect("reopen engine")
+    }
+
+    /// recovery report of the latest `engine.open`
+    fn last_recovery(e: &Engine) -> serde_json::Value {
+        let log = e.report_export(0, 100).expect("report");
+        log.iter()
+            .rev()
+            .find(|x| x["event"] == "engine.open")
+            .map(|x| x["data"]["recovery"].clone())
+            .expect("engine.open entry")
+    }
+
+    /// An idem key replays inside its TTL and re-executes after it, and the
+    /// record keeps one ts from Processing to Completed (the expiry index
+    /// is keyed by it).
+    #[test]
+    fn idem_replay_stops_at_ttl() {
+        let (dir, mut e) = fresh("idem-ttl");
+        let first = e.execute(idem_exec("k1", "r1", 1)).expect("execute");
+        assert!(!first.replayed_from_cache);
+        let rec = idem_record(&e, b"k1");
+        let ts = crate::engine::idem_rec_ts(&rec).expect("ts");
+        assert_eq!((rec[0], &rec[17..]), (2, b"r1".as_slice()));
+        assert!(
+            e.idem_exp
+                .get(crate::engine::idem_exp_key(ts, b"k1"))
+                .expect("index")
+                .is_some(),
+            "the Completed record is indexed"
+        );
+
+        let again = e.execute(idem_exec("k1", "r1", 1)).expect("replay");
+        assert!(again.replayed_from_cache && again.lsn == first.lsn);
+        assert_eq!(again.response.as_deref(), Some("r1"));
+
+        // 25h later: age the record and move its index entry with it
+        let old = crate::engine::idem_exp_key(ts, b"k1");
+        e.idem_exp.remove(&old).expect("drop index entry");
+        let aged = crate::now_ms() - TTL_MS - 3_600_000;
+        e.idem
+            .insert(b"k1", crate::engine::idem_rec(2, first.lsn, aged, b"r1"))
+            .expect("age record");
+        e.idem_exp
+            .insert(crate::engine::idem_exp_key(aged, b"k1"), Vec::<u8>::new())
+            .expect("age index entry");
+
+        let late = e.execute(idem_exec("k1", "r2", 2)).expect("execute");
+        assert!(!late.replayed_from_cache, "a key past its TTL re-executes");
+        assert!(late.lsn > first.lsn);
+        let rec = idem_record(&e, b"k1");
+        let now_ts = crate::engine::idem_rec_ts(&rec).expect("ts");
+        assert!(now_ts > aged, "the replacement record is not aged");
+        assert!(
+            e.idem_exp
+                .get(crate::engine::idem_exp_key(now_ts, b"k1"))
+                .expect("index")
+                .is_some(),
+            "the replacement is indexed"
+        );
+        assert_eq!(exp_count(&e), 1, "the aged index entry is gone");
+        e.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sweep is driven by the expiry index, so it reaches every expired
+    /// record whatever its key looks like (the old 1/256 keyspace sample
+    /// never reached keys under some prefixes) and stays within budget.
+    #[test]
+    fn idem_sweep_covers_every_key_and_respects_budget() {
+        let (dir, mut e) = fresh("idem-sweep");
+        for i in 0..300u32 {
+            let mut key = vec![if i % 2 == 0 { 0xff } else { 0x00 }];
+            key.extend_from_slice(&i.to_be_bytes());
+            plant(&e, &key, 2, TTL_MS + 10_000 + i as i64, true);
+        }
+        for i in 0..5u32 {
+            plant(&e, format!("live-{i}").as_bytes(), 2, 1_000, true);
+        }
+        assert_eq!(idem_count(&e), 305);
+        assert_eq!(e.idem_sweep(crate::now_ms()), (300, 0));
+        assert_eq!(idem_count(&e), 5, "only the live records remain");
+        assert_eq!(exp_count(&e), 5);
+
+        for i in 0..600u32 {
+            plant(&e, format!("old-{i}").as_bytes(), 2, TTL_MS + 20_000, true);
+        }
+        assert_eq!(e.idem_sweep(crate::now_ms()), (512, 0), "budget per sweep");
+        assert_eq!(
+            e.idem_sweep(crate::now_ms()),
+            (88, 0),
+            "next sweep drains the rest"
+        );
+        assert_eq!(idem_count(&e), 5);
+        e.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An index entry whose ts is not the record's describes a record that
+    /// a re-execution replaced: the sweep drops the entry, keeps the record.
+    #[test]
+    fn idem_sweep_keeps_record_replaced_by_reexecution() {
+        let (dir, mut e) = fresh("idem-stale");
+        plant(&e, b"k", 2, 1_000, true);
+        let stale_ts = crate::now_ms() - TTL_MS - 5_000;
+        e.idem_exp
+            .insert(
+                crate::engine::idem_exp_key(stale_ts, b"k"),
+                Vec::<u8>::new(),
+            )
+            .expect("stale index entry");
+        assert_eq!(e.idem_sweep(crate::now_ms()), (0, 1));
+        assert!(
+            e.idem.get(b"k").expect("get").is_some(),
+            "a live record survives a stale index entry"
+        );
+        assert_eq!(exp_count(&e), 1);
+        e.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opening a dir written before the index existed indexes every record,
+    /// drops the expired and malformed ones, and reports both.
+    #[test]
+    fn reopen_backfills_index_and_drops_expired() {
+        let (dir, mut e) = fresh("idem-backfill");
+        let live_ts = plant(&e, b"live", 2, 1_000, false);
+        plant(&e, b"gone", 2, TTL_MS + 1, true);
+        e.idem
+            .insert(b"junk", vec![2, 0, 0])
+            .expect("malformed record");
+        // a dir written before the index existed carries neither entries
+        // nor the "index complete" mark the first open already set
+        e.meta.remove(b"idem_indexed").expect("drop index mark");
+        e.close().expect("close");
+        drop(e);
+
+        let mut e = reopen(&dir, "idem-backfill");
+        assert_eq!(idem_count(&e), 1, "expired and malformed records are gone");
+        assert!(e.idem.get(b"junk").expect("get").is_none());
+        assert!(
+            e.idem_exp
+                .get(crate::engine::idem_exp_key(live_ts, b"live"))
+                .expect("index")
+                .is_some(),
+            "the surviving record is indexed"
+        );
+        assert_eq!(exp_count(&e), 1, "the expired record's index entry is gone");
+        assert_eq!(
+            e.meta
+                .get(b"idem_indexed")
+                .expect("meta")
+                .map(|v| v.to_vec()),
+            Some(b"1".to_vec())
+        );
+        let rec = last_recovery(&e);
+        assert_eq!(rec["idem_expired"], serde_json::json!(2), "{rec}");
+        assert_eq!(rec["idem_indexed"], serde_json::json!(1), "{rec}");
+
+        // a complete index is not rebuilt on the next open
+        e.close().expect("close");
+        drop(e);
+        let mut e = reopen(&dir, "idem-backfill");
+        let rec = last_recovery(&e);
+        assert_eq!(
+            (rec["idem_expired"].clone(), rec["idem_indexed"].clone()),
+            (serde_json::json!(0), serde_json::json!(0)),
+            "{rec}"
+        );
+        e.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed execute leaves a terminal Aborted record, so a retry
+    /// re-executes instead of replaying, and the ts survives both states.
+    #[test]
+    fn idem_failed_attempt_is_aborted_and_retry_reexecutes() {
+        let (dir, mut e) = fresh("idem-abort");
+        let bad = MutateRequest {
+            actor: "test".into(),
+            ops: vec![Op::Sql {
+                kind: SqlKind::Upsert,
+                table: "no_such_table".into(),
+                pk_col: "id".into(),
+                columns: vec!["id".into()],
+                values: vec![PortValue::Int(1)],
+                pk: PortValue::Int(1),
+            }],
+            idem_key: Some("k".into()),
+            response: None,
+        };
+        assert!(e.execute(bad).is_err(), "apply fails on a missing table");
+        let rec = idem_record(&e, b"k");
+        let ts = crate::engine::idem_rec_ts(&rec).expect("ts");
+        assert_eq!(rec[0], 3, "the failed attempt is terminal Aborted");
+
+        let ok = e.execute(idem_exec("k", "ok", 1)).expect("retry");
+        assert!(
+            !ok.replayed_from_cache,
+            "a retry after a failure re-executes"
+        );
+        let rec = idem_record(&e, b"k");
+        assert_eq!(rec[0], 2);
+        let new_ts = crate::engine::idem_rec_ts(&rec).expect("ts");
+        assert!(
+            e.idem_exp
+                .get(crate::engine::idem_exp_key(new_ts, b"k"))
+                .expect("index")
+                .is_some(),
+            "the retry is indexed at its own ts"
+        );
+        assert!(
+            e.idem_exp
+                .get(crate::engine::idem_exp_key(ts, b"k"))
+                .expect("index")
+                .is_none(),
+            "the aborted attempt's index entry is replaced"
+        );
+        assert_eq!(exp_count(&e), 1, "one index entry for the key");
+        e.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A retry landing in the same millisecond as the record it replaces is
+    /// indexed under the same key: the old entry's removal must not shadow
+    /// the insert, or the new record would never expire.
+    #[test]
+    fn idem_same_ms_retry_keeps_the_index_entry() {
+        let (dir, mut e) = fresh("idem-same-ms");
+        let mut hit = false;
+        for _ in 0..200 {
+            let ts = plant(&e, b"same", 3, 0, true);
+            let out = e.execute(idem_exec("same", "ok", 1)).expect("retry");
+            if crate::engine::idem_rec_ts(&idem_record(&e, b"same")) == Some(ts) {
+                hit = true;
+                assert!(!out.replayed_from_cache);
+                assert_eq!(exp_count(&e), 1, "one entry, owned by the new record");
+                assert!(
+                    e.idem_exp
+                        .get(crate::engine::idem_exp_key(ts, b"same"))
+                        .expect("index")
+                        .is_some(),
+                    "the new record is indexed"
+                );
+                break;
+            }
+        }
+        assert!(hit, "never landed a retry in the same millisecond");
+        e.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Recovery finishes a record left in Processing without moving its ts.
+    #[test]
+    fn reopen_finishes_processing_record_keeping_its_ts() {
+        let (dir, mut e) = fresh("idem-finish");
+        let out = e.execute(idem_exec("k", "done", 1)).expect("execute");
+        let ts = crate::engine::idem_rec_ts(&idem_record(&e, b"k")).expect("ts");
+        // crash window: the tx committed, the record never left Processing
+        e.idem
+            .insert(b"k", crate::engine::idem_rec(1, out.lsn, ts, b""))
+            .expect("rewind to Processing");
+        e.close().expect("close");
+        drop(e);
+
+        let mut e = reopen(&dir, "idem-finish");
+        let rec = idem_record(&e, b"k");
+        assert_eq!(rec[0], 2, "finished as Completed");
+        assert_eq!(
+            crate::engine::idem_rec_ts(&rec),
+            Some(ts),
+            "the journal ts is kept"
+        );
+        assert_eq!(exp_count(&e), 1);
+        e.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

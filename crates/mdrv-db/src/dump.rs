@@ -372,7 +372,13 @@ pub fn info(dir: &Path) -> ExitCode {
             );
         }
     }
-    for k in ["applied_lsn", "checkpoint_lsn", "db_name", "entry_schema"] {
+    for k in [
+        "applied_lsn",
+        "checkpoint_lsn",
+        "db_name",
+        "entry_schema",
+        "idem_indexed",
+    ] {
         if let Ok(Some(v)) = o.meta.get(k.as_bytes()) {
             println!("meta: {k} = {}", decode_meta(&v));
         }
@@ -601,6 +607,7 @@ fn idem(o: &Open, f: &F) -> ExitCode {
         let name = match state {
             1 => "processing",
             2 => "completed",
+            3 => "aborted",
             _ => "?",
         };
         let line = if f.json {
