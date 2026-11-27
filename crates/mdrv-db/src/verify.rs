@@ -59,13 +59,16 @@ pub fn run(engine: &Engine) -> Result<serde_json::Value, MdrvDbError> {
         checked += 1;
     }
 
-    // 2. blobs: sha256(file) == filename (streamed); orphans reported, not
-    // deleted; WAL-referenced blobs must exist
+    // 2. blobs: sha256(file) == filename (streamed). A blob that a live
+    // entry references must exist, unless a later entry dropped it. Files
+    // no entry references any more (orphans after a checkpoint) are not
+    // reported and not removed: the journal no longer knows about them.
     let mut blob_files = 0u64;
     let mut blob_bytes = 0u64;
+    let mut buf = vec![0u8; 1 << 20];
     for (hash_hex, path) in engine.blobs.walk_final()? {
         blob_files += 1;
-        let (got, n) = crate::blob::BlobStore::hash_file(&path)?;
+        let (got, n) = crate::blob::hash_file_buf(&path, &mut buf)?;
         blob_bytes += n;
         if got != hash_hex {
             anomalies.push(format!("blob {hash_hex}: content hash mismatch"));
@@ -139,7 +142,8 @@ pub fn run(engine: &Engine) -> Result<serde_json::Value, MdrvDbError> {
 
 /// Verify a recovery backup directory (manifest.json + app.db + fjall/ +
 /// blobs/): re-hashes every manifest-listed file with blake3 and compares
-/// sizes. No engine, no lock — safe next to a running owner.
+/// sizes. Only manifest-listed files are looked at. No engine, no lock:
+/// safe next to a running owner.
 pub fn run_backup(backup_dir: &std::path::Path) -> Result<serde_json::Value, MdrvDbError> {
     let mf = backup_dir.join("manifest.json");
     let text = std::fs::read_to_string(&mf)?;
@@ -148,21 +152,22 @@ pub fn run_backup(backup_dir: &std::path::Path) -> Result<serde_json::Value, Mdr
     let mut anomalies: Vec<String> = Vec::new();
     let mut files = 0u64;
     let mut bytes_total = 0u64;
+    // streamed: a blob may be far larger than RAM
+    let mut buf = vec![0u8; 1 << 20];
     if let Some(list) = manifest.get("files").and_then(|f| f.as_array()) {
         for f in list {
             let rel = f.get("path").and_then(|p| p.as_str()).unwrap_or_default();
             let want = f.get("blake3").and_then(|b| b.as_str()).unwrap_or_default();
             let want_bytes = f.get("bytes").and_then(|b| b.as_u64()).unwrap_or(0);
             let p = backup_dir.join(rel);
-            match std::fs::read(&p) {
-                Ok(bytes) => {
+            match crate::backup::digest_file(&p, &mut buf) {
+                Ok((got, bytes)) => {
                     files += 1;
-                    bytes_total += bytes.len() as u64;
-                    let got = crate::blob::hex(&blake3::hash(&bytes).as_bytes()[..16]);
+                    bytes_total += bytes;
                     if got != want {
                         anomalies.push(format!("{rel}: checksum mismatch"));
                     }
-                    if bytes.len() as u64 != want_bytes {
+                    if bytes != want_bytes {
                         anomalies.push(format!("{rel}: size mismatch"));
                     }
                 }

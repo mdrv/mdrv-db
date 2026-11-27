@@ -104,6 +104,17 @@ expect_contains "restore verifies" "$OUT" 'verify'
 [ -d "$REST/live/fjall" ] && ok "restored into live/ layout" || bad "restore missing live/fjall"
 OUT=$($BIN info "$REST" 2>&1); check "info on restored" 0 $?
 $BIN restore "$BK" "$REST" >/dev/null 2>&1; check "restore refuses overwrite" 1 $?
+# a backup is built beside its destination and published by one rename
+mkdir -p "$T/bk-full" && printf 'keep' > "$T/bk-full/keep.txt"
+OUT=$($BIN backup "$DB" --dest "$T/bk-full" 2>&1); check "backup: non-empty dest refused" 1 $?
+expect_contains "non-empty dest explained" "$OUT" "not empty"
+[ "$(cat "$T/bk-full/keep.txt")" = "keep" ] && ok "non-empty dest untouched" || bad "dest clobbered"
+[ -z "$(ls -A "$T" | grep '\.partial$')" ] && ok "refused backup leaves no .partial dir" || bad "partial dir left behind"
+mkdir -p "$T/bk-empty"
+OUT=$($BIN backup "$DB" --dest "$T/bk-empty" 2>&1); check "backup: existing empty dest accepted" 0 $?
+[ -f "$T/bk-empty/manifest.json" ] && ok "backup into empty dest has a manifest" || bad "empty dest backup has no manifest"
+[ -z "$(ls -A "$T" | grep '\.partial$')" ] && ok "no .partial dir after a good backup" || bad "partial dir left behind"
+[ -z "$(find "$T/bk-empty" -name '.staging')" ] && ok "backup never carries .staging" || bad ".staging copied into the backup"
 # regression: a flat-layout envelope (fjall/ at the root) must not be
 # shadowed by a fresh live/ dir created by restore
 mkdir -p "$T/flatdb/fjall" "$T/fakebk"
@@ -141,6 +152,17 @@ sed -i 's/retention_days = 7/retention_days = 0/' "$DCFG"
 MDRV_DB_CONFIG=$DCFG $BIN daemon run dtest --once >/dev/null 2>&1
 N3=$(ls -1d "$T/dtest/recovery/"*-daemon 2>/dev/null | wc -l)
 [ "$N3" = 1 ] && ok "retention prunes old, keeps newest" || bad "retention left $N3 backups"
+# only a dir with its manifest is a backup: one named like a backup
+# without it is neither counted nor pruned; a day-old partial dir is swept
+mkdir -p "$T/dtest/recovery/9999999999999-daemon/junk" "$T/dtest/recovery/.stale.partial/x"
+touch -d '2 days ago' "$T/dtest/recovery/.stale.partial"
+NB=$(MDRV_DB_CONFIG=$DCFG $BIN daemon status --json 2>&1 | grep -o '"backups": [0-9]*' | head -1)
+[ "$NB" = '"backups": 1' ] && ok "a dir without manifest.json is not counted" || bad "counted a manifest-less dir: $NB"
+OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon run dtest --once 2>&1)
+expect_contains "a stale partial dir is swept" "$OUT" "removed 1 unfinished backup dir(s)"
+[ -d "$T/dtest/recovery/9999999999999-daemon/junk" ] && ok "manifest-less dir left alone" || bad "prune deleted a dir that is not a backup"
+[ ! -d "$T/dtest/recovery/.stale.partial" ] && ok "stale partial dir removed" || bad "stale partial dir kept"
+rm -rf "$T/dtest/recovery/9999999999999-daemon"
 # disk guard + keep=N retention
 sed -i 's/retention_days = 0/min_free = "9999G"\nkeep = 2/' "$DCFG"
 OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon run dtest --once 2>&1)
@@ -265,6 +287,16 @@ expect_contains "rebuild verify ok" "$OUT" '"ok":true'
 [ -n "$(ls -A "$RDB/live/quarantine" 2>/dev/null)" ] && ok "damaged port quarantined" || bad "quarantine empty"
 OUT=$($BIN blob get "$RDB" "$H2" 2>&1); check "rebuild: post-backup blob survives" 0 $?
 $BIN verify "$RDB" >/dev/null 2>&1; check "rebuild: verify clean after" 0 $?
+# a damaged newer backup is skipped for the newest one that verifies
+$BIN backup "$RDB" >/dev/null 2>&1; check "rebuild: third backup" 0 $?
+BK3=$(ls -d "$RDB"/recovery/[0-9]*-offline | tail -1)
+printf 'X' | dd of="$BK3/app.db" bs=1 seek=100 conv=notrunc 2>/dev/null
+$BIN verify "$BK3" >/dev/null 2>&1; check "rebuild: damaged newest backup detected" 1 $?
+dd if=/dev/urandom of="$RDB/live/app.db" bs=4096 count=8 conv=notrunc 2>/dev/null
+OUT=$($BIN rebuild "$RDB" 2>&1); check "rebuild skips a damaged newest backup" 0 $?
+expect_contains "rebuild says what it skipped" "$OUT" "skipped 1 newer backup(s)"
+expect_contains "rebuild used the older backup" "$OUT" "$BK2"
+$BIN rebuild "$RDB" --backup "$BK3" >/dev/null 2>&1; check "rebuild: damaged --backup refused" 1 $?
 $BIN rebuild "$RDB" --backup "$T/nope" >/dev/null 2>&1; check "rebuild: bad --backup fails" 1 $?
 mkdir -p "$T/nobk" && $BIN rebuild "$T/nobk" >/dev/null 2>&1; check "rebuild: no backups fails" 1 $?
 

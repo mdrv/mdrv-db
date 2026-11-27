@@ -180,6 +180,29 @@ fn idem_exp_key_ts(k: &[u8]) -> i64 {
     i64::from_be_bytes(k[..8].try_into().expect("8-byte ts")) ^ (1i64 << 63)
 }
 
+/// Every keyspace of the journal. A backup snapshots them in this order,
+/// so a keyspace added here is carried by backups without further change.
+pub(crate) const KEYSPACES: [&str; 6] = ["wal", "marks", "idem", "idem_exp", "report", "meta"];
+
+/// Create options of one keyspace. The report is a sampled log: it keeps
+/// at most ~64 MB of the newest entries (FIFO compaction), so it cannot
+/// grow without bound on a busy engine.
+fn keyspace_options(name: &str) -> KeyspaceCreateOptions {
+    if name == "report" {
+        KeyspaceCreateOptions::default()
+            .compaction_strategy(std::sync::Arc::new(Fifo::new(64_000_000, Some(2_592_000))))
+    } else {
+        KeyspaceCreateOptions::default()
+    }
+}
+
+/// Open (or create) a keyspace with the options every engine and every
+/// backup snapshot of this crate uses.
+pub(crate) fn open_keyspace(db: &Database, name: &str) -> Result<Keyspace, MdrvDbError> {
+    let ks = db.keyspace(name, || keyspace_options(name))?;
+    Ok(ks)
+}
+
 impl Engine {
     /// Open (or create) a data dir, then run recovery-on-open.
     /// `name` guards against path mix-ups (meta.db_name must match).
@@ -194,15 +217,12 @@ impl Engine {
         let fjall_dir = root.join("fjall");
 
         let db = Database::builder(&fjall_dir).open()?;
-        let wal = db.keyspace("wal", KeyspaceCreateOptions::default)?;
-        let marks = db.keyspace("marks", KeyspaceCreateOptions::default)?;
-        let idem = db.keyspace("idem", KeyspaceCreateOptions::default)?;
-        let idem_exp = db.keyspace("idem_exp", KeyspaceCreateOptions::default)?;
-        let report = db.keyspace("report", || {
-            KeyspaceCreateOptions::default()
-                .compaction_strategy(std::sync::Arc::new(Fifo::new(64_000_000, Some(2_592_000))))
-        })?;
-        let meta = db.keyspace("meta", KeyspaceCreateOptions::default)?;
+        let wal = open_keyspace(&db, "wal")?;
+        let marks = open_keyspace(&db, "marks")?;
+        let idem = open_keyspace(&db, "idem")?;
+        let idem_exp = open_keyspace(&db, "idem_exp")?;
+        let report = open_keyspace(&db, "report")?;
+        let meta = open_keyspace(&db, "meta")?;
 
         // name guard
         match meta.get(META_NAME)? {
@@ -1030,9 +1050,15 @@ impl Engine {
     /// Prune WAL+marks up to `min(max_lsn, live watermark)`. Backup flows
     /// pass the LSN their artifacts actually captured so a concurrent
     /// writer's newer entries stay replay-able from the primary envelope.
-    /// Safe against concurrent execute(): pruned keys are strictly below
-    /// any LSN a racing writer can allocate past `upto`.
+    /// Pruned keys are strictly below any LSN a writer can allocate past
+    /// `upto`. Runs under the write lock all the same: a backup snapshots
+    /// the keyspaces one after another, and a prune landing between two of
+    /// those passes would hand it a WAL entry without its mark.
     pub fn checkpoint_upto(&self, max_lsn: u64, compact: bool) -> Result<u64, MdrvDbError> {
+        let _write = self
+            .write_mu
+            .lock()
+            .map_err(|_| MdrvDbError::Usage("engine write lock poisoned".into()))?;
         let upto = self.applied.load(Ordering::SeqCst).min(max_lsn);
         if upto == 0 {
             return Ok(0);

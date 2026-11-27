@@ -233,20 +233,30 @@ fn disk_guard(j: &Job) -> Option<String> {
     }
 }
 
-/// Delete expired backup dirs, always keeping the newest. Returns
-/// (kept, removed).
+/// A backup dir is one that carries its manifest: `backup::run` renames a
+/// finished backup into place only once the manifest is written, so a dir
+/// without one is not a backup (never finished, or not ours).
+pub(crate) fn is_backup_dir(p: &Path) -> bool {
+    p.join("manifest.json").is_file()
+}
+
+/// Delete expired backup dirs, always keeping the newest, and remove
+/// stale partial dirs. Returns (kept, removed, partial dirs removed).
 pub(crate) fn prune_backups(
     recovery: &Path,
     retention_days: Option<i64>,
     keep: Option<usize>,
-) -> Result<(usize, usize), String> {
+) -> Result<(usize, usize, usize), String> {
+    let partials = sweep_partials(recovery);
     let mut dirs: Vec<(i64, PathBuf)> = Vec::new();
     for e in std::fs::read_dir(recovery)
         .map_err(|e| e.to_string())?
         .flatten()
     {
         let p = e.path();
-        if p.is_dir() {
+        // Only what count_backups counts. A dir named like a backup but
+        // without its manifest is not ours to delete: the operator decides.
+        if p.is_dir() && is_backup_dir(&p) {
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                 if let Some(ts) = backup_ts(name) {
                     dirs.push((ts, p));
@@ -255,7 +265,7 @@ pub(crate) fn prune_backups(
         }
     }
     if dirs.is_empty() {
-        return Ok((0, 0));
+        return Ok((0, 0, partials));
     }
     dirs.sort_by_key(|(ts, _)| *ts);
     let cutoff = retention_days.map(|d| mdrv_db::now_ms() - d.saturating_mul(86_400_000));
@@ -275,7 +285,43 @@ pub(crate) fn prune_backups(
             removed += 1;
         }
     }
-    Ok((dirs.len() - removed, removed))
+    Ok((dirs.len() - removed, removed, partials))
+}
+
+/// Age at which prune removes the partial dir of a backup that never
+/// finished.
+const PARTIAL_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Remove partial dirs of backups that died mid-way (`.<name>.partial`,
+/// see `backup::run`) once they have not changed for a day. A young one
+/// is left alone: it may be a backup in progress. A backup is built to
+/// survive that too: losing its dir only makes it fail, cleanly.
+fn sweep_partials(recovery: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(recovery) else {
+        return 0;
+    };
+    let now = mdrv_db::now_ms();
+    let mut removed = 0;
+    for e in rd.flatten() {
+        let p = e.path();
+        let partial = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.') && n.ends_with(".partial"));
+        if !partial || !p.is_dir() {
+            continue;
+        }
+        let changed_ms = std::fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if now - changed_ms >= PARTIAL_MAX_AGE_MS && std::fs::remove_dir_all(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 pub(crate) fn count_backups(recovery: &Path) -> usize {
@@ -283,7 +329,9 @@ pub(crate) fn count_backups(recovery: &Path) -> usize {
         .map(|rd| {
             rd.flatten()
                 .filter(|e| {
-                    e.path().is_dir() && e.file_name().to_str().and_then(backup_ts).is_some()
+                    e.path().is_dir()
+                        && e.file_name().to_str().and_then(backup_ts).is_some()
+                        && is_backup_dir(&e.path())
                 })
                 .count()
         })
@@ -367,11 +415,14 @@ pub(crate) fn execute(j: &Job) -> State {
     };
     let mut detail = detail;
     if j.retention_days.is_some() || j.keep.is_some() {
-        if let Ok((kept, removed)) =
+        if let Ok((kept, removed, partials)) =
             prune_backups(&j.data_dir.join("recovery"), j.retention_days, j.keep)
         {
             if removed > 0 {
                 detail = format!("{detail}; pruned {removed} old backup(s), kept {kept}");
+            }
+            if partials > 0 {
+                detail = format!("{detail}; removed {partials} unfinished backup dir(s)");
             }
         }
     }

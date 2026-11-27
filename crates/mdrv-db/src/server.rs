@@ -312,7 +312,9 @@ async fn backups(
             .map(|e| e.path())
             .filter_map(|p| {
                 let name = p.file_name()?.to_string_lossy().into_owned();
-                daemon::backup_ts(&name).map(|ts| (ts, p))
+                daemon::backup_ts(&name)
+                    .filter(|_| daemon::is_backup_dir(&p))
+                    .map(|ts| (ts, p))
             })
             .collect();
         dirs.sort_by_key(|b| std::cmp::Reverse(b.0));
@@ -485,10 +487,10 @@ async fn prune(
         tokio::task::spawn_blocking(move || daemon::prune_backups(&recovery, retention, keep))
             .await;
     match pruned {
-        Ok(Ok((kept, removed))) => {
-            Json(json!({"type": "prune", "slug": slug, "kept": kept, "removed": removed}))
-                .into_response()
-        }
+        Ok(Ok((kept, removed, partials))) => Json(
+            json!({"type": "prune", "slug": slug, "kept": kept, "removed": removed, "partials": partials}),
+        )
+        .into_response(),
         Ok(Err(e)) => {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response()
         }

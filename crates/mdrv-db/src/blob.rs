@@ -36,20 +36,7 @@ impl BlobStore {
     /// Streamed sha256 of a file, 1 MiB at a time (blobs may exceed RAM).
     /// Returns (hex hash, total bytes read).
     pub fn hash_file(path: &Path) -> io::Result<(String, u64)> {
-        use std::io::Read;
-        let mut f = fs::File::open(path)?;
-        let mut h = Sha256::new();
-        let mut buf = vec![0u8; 1 << 20];
-        let mut n = 0u64;
-        loop {
-            let k = f.read(&mut buf)?;
-            if k == 0 {
-                break;
-            }
-            h.update(&buf[..k]);
-            n += k as u64;
-        }
-        Ok((hex(&h.finalize()), n))
+        hash_file_buf(path, &mut vec![0u8; 1 << 20])
     }
 
     pub fn final_path(&self, hash_hex: &str) -> PathBuf {
@@ -189,6 +176,24 @@ impl BlobStore {
         }
         Ok(out)
     }
+}
+
+/// [`BlobStore::hash_file`] over a caller-owned read buffer, so a sweep
+/// over many blobs allocates (and zero-fills) one buffer, not one per file.
+pub(crate) fn hash_file_buf(path: &Path, buf: &mut [u8]) -> io::Result<(String, u64)> {
+    use std::io::Read;
+    let mut f = fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut n = 0u64;
+    loop {
+        let k = f.read(buf)?;
+        if k == 0 {
+            break;
+        }
+        h.update(&buf[..k]);
+        n += k as u64;
+    }
+    Ok((hex(&h.finalize()), n))
 }
 
 fn temp_write_and_sync(path: &Path, bytes: &[u8]) -> io::Result<()> {

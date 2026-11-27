@@ -1039,4 +1039,263 @@ mod tests {
         drop(e);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ---- backup: logical journal snapshot, pinned blobs, atomic publish ----
+
+    /// Three rows (the second one with an idempotency key) and one
+    /// promoted blob; returns the blob hash.
+    fn seed_for_backup(e: &Engine) -> String {
+        for i in 0..3 {
+            let req = if i == 1 {
+                idem_exec("k1", "r1", i)
+            } else {
+                plain(i)
+            };
+            e.execute(req).expect("execute");
+        }
+        let (hash, _) = e.put_blob(b"hello blob").expect("put_blob");
+        assert!(e.blobs.promote(&hash).expect("promote"));
+        hash
+    }
+
+    fn key_count(ks: &fjall::Keyspace) -> usize {
+        ks.iter().count()
+    }
+
+    /// Sorted entry names of a directory.
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).expect("mkdir");
+        for e in std::fs::read_dir(src).expect("read_dir") {
+            let e = e.expect("entry");
+            if e.file_type().expect("type").is_dir() {
+                copy_tree(&e.path(), &dst.join(e.file_name()));
+            } else {
+                std::fs::copy(e.path(), dst.join(e.file_name())).expect("copy");
+            }
+        }
+    }
+
+    #[test]
+    fn backup_is_a_logical_snapshot_that_restores() {
+        let (dir, mut e) = fresh("backup-snapshot");
+        let hash = seed_for_backup(&e);
+        let applied = e.status()["applied_lsn"].as_u64().expect("lsn num");
+        let before = [
+            key_count(&e.wal),
+            key_count(&e.marks),
+            key_count(&e.idem),
+            key_count(&e.idem_exp),
+            key_count(&e.report),
+            key_count(&e.meta),
+        ];
+        assert_eq!(
+            before[..4],
+            [3, 3, 1, 1],
+            "three entries, one idempotency record"
+        );
+
+        let recovery = dir.join("recovery");
+        let dest = recovery.join("7-offline");
+        let out = crate::backup::run(&e, &dest).expect("backup");
+        assert_eq!(out.manifest["applied_lsn"], serde_json::json!(applied));
+        assert_eq!(
+            names_in(&recovery),
+            ["7-offline"],
+            "published by rename, no partial dir left beside it"
+        );
+        assert_eq!(
+            names_in(&dest),
+            ["app.db", "blobs", "fjall", "manifest.json"]
+        );
+        assert_eq!(names_in(&dest.join("blobs")), [hash[..2].to_string()]);
+        let mut paths: Vec<&str> = out.manifest["files"]
+            .as_array()
+            .expect("files")
+            .iter()
+            .map(|f| f["path"].as_str().expect("path"))
+            .collect();
+        paths.sort();
+        assert_eq!(paths.first(), Some(&"app.db"));
+        let blob_rel = format!("blobs/{}/{}", &hash[..2], hash);
+        assert!(paths.contains(&blob_rel.as_str()), "the blob is listed");
+        assert!(
+            paths.iter().any(|p| p.starts_with("fjall/")),
+            "the journal is listed"
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains(".staging")),
+            "staging is never part of a backup"
+        );
+
+        // the backup's blob is a file of its own, not the live one
+        let backup_blob = dest.join(&blob_rel);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                std::fs::metadata(&backup_blob).expect("blob").nlink(),
+                1,
+                "no inode shared with the live store"
+            );
+        }
+        assert_eq!(
+            crate::verify::run_backup(&dest).expect("verify")["ok"],
+            serde_json::json!(true)
+        );
+
+        // the journal copy is complete: every keyspace, every live key
+        let snap = fjall::Database::builder(dest.join("fjall"))
+            .open()
+            .expect("open the snapshot");
+        for (i, name) in crate::engine::KEYSPACES.iter().enumerate() {
+            let ks = snap
+                .keyspace(name, fjall::KeyspaceCreateOptions::default)
+                .expect("keyspace");
+            assert_eq!(key_count(&ks), before[i], "keyspace {name}");
+        }
+        drop(snap);
+
+        // restore: the backup opens as an engine and carries the rows,
+        // with the live blob gone
+        let restored = dir.join("restored/live");
+        copy_tree(&dest, &restored);
+        std::fs::remove_file(e.blob_path(&hash).expect("live blob")).expect("remove live blob");
+        let mut r = reopen(&restored, "backup-snapshot");
+        assert_eq!(
+            r.recovery_report().expect("recovery").replayed,
+            0,
+            "the port snapshot sits at the watermark"
+        );
+        let rows = r
+            .query("SELECT id FROM t ORDER BY id", Vec::new())
+            .expect("query");
+        assert_eq!(rows.as_array().expect("rows").len(), 3);
+        let got = std::fs::read(r.blob_path(&hash).expect("restored blob")).expect("read blob");
+        assert_eq!(got, b"hello blob");
+        let again = r.execute(idem_exec("k1", "r1", 1)).expect("execute");
+        assert!(
+            again.replayed_from_cache,
+            "the idempotency cache travelled along"
+        );
+
+        r.close().expect("close");
+        drop(r);
+        e.close().expect("close");
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_refuses_a_destination_that_is_not_empty() {
+        let (dir, mut e) = fresh("backup-dest");
+        e.execute(plain(1)).expect("execute");
+
+        let full = dir.join("full");
+        std::fs::create_dir_all(&full).expect("mkdir");
+        std::fs::write(full.join("keep.txt"), "keep").expect("write");
+        let err = crate::backup::run(&e, &full).expect_err("a non-empty dir is refused");
+        assert!(matches!(err, crate::MdrvDbError::Usage(_)), "{err}");
+        assert!(err.to_string().contains("not empty"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(full.join("keep.txt")).expect("read"),
+            "keep"
+        );
+
+        let file = dir.join("in-the-way");
+        std::fs::write(&file, b"x").expect("write");
+        assert!(matches!(
+            crate::backup::run(&e, &file),
+            Err(crate::MdrvDbError::Usage(_))
+        ));
+        assert_eq!(std::fs::read(&file).expect("read"), b"x");
+
+        let partials: Vec<String> = names_in(&dir)
+            .into_iter()
+            .filter(|n| n.ends_with(".partial"))
+            .collect();
+        assert_eq!(
+            partials,
+            Vec::<String>::new(),
+            "nothing built beside a refused destination"
+        );
+
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).expect("mkdir");
+        crate::backup::run(&e, &empty).expect("an empty dir is the destination");
+        assert!(empty.join("manifest.json").is_file());
+
+        e.close().expect("close");
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A port whose `VACUUM INTO` fails: the first step of a backup.
+    struct NoVacuum(TursoPort);
+
+    impl crate::port::DataPort for NoVacuum {
+        fn exec_tx(&self, stmts: &[crate::port::Stmt]) -> Result<u64, String> {
+            self.0.exec_tx(stmts)
+        }
+        fn exec(&self, sql: &str) -> Result<u64, String> {
+            if sql.starts_with("VACUUM") {
+                return Err("vacuum refused".into());
+            }
+            self.0.exec(sql)
+        }
+        fn query(&self, sql: &str, params: &[PortValue]) -> Result<crate::port::QueryOut, String> {
+            self.0.query(sql, params)
+        }
+        fn integrity_check(&self) -> Result<String, String> {
+            self.0.integrity_check()
+        }
+    }
+
+    #[test]
+    fn failed_backup_leaves_nothing_behind_and_the_engine_lives_on() {
+        let dir = std::env::temp_dir().join(format!("mdrv-db-backup-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let port = TursoPort::open(dir.join("app.db")).expect("port");
+        let mut e = Engine::open(
+            &dir,
+            "backup-fail",
+            Box::new(NoVacuum(port)),
+            EngineConfig::default(),
+        )
+        .expect("open");
+        e.bootstrap(&["CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)".into()])
+            .expect("bootstrap");
+        e.execute(plain(1)).expect("execute");
+
+        let recovery = dir.join("recovery");
+        let dest = recovery.join("1-offline");
+        let err = crate::backup::run(&e, &dest).expect_err("the backup must fail");
+        assert!(err.to_string().contains("vacuum refused"), "{err}");
+        assert!(!dest.exists());
+        assert_eq!(names_in(&recovery), Vec::<String>::new(), "no partial dir");
+
+        // the lock is released with the failure
+        let lsn = e.execute(plain(2)).expect("execute").lsn;
+        assert_eq!(lsn, 2);
+        e.close().expect("close");
+        drop(e);
+
+        // and the next attempt, on a healthy port, publishes the backup
+        let mut e = reopen(&dir, "backup-fail");
+        crate::backup::run(&e, &dest).expect("backup");
+        assert!(dest.join("manifest.json").is_file());
+        assert_eq!(names_in(&recovery), ["1-offline"]);
+        e.close().expect("close");
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

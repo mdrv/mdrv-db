@@ -178,7 +178,7 @@ enum Cmd {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Write a recovery backup (persist + VACUUM INTO + copies + manifest) — owner must be stopped
+    /// Write a recovery backup (port snapshot + journal snapshot + blobs + manifest, published whole) — owner must be stopped
     Backup {
         #[arg(value_hint = ValueHint::DirPath)]
         data_dir: PathBuf,
