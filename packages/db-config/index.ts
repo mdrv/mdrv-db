@@ -6,7 +6,12 @@
  */
 import { parse } from 'smol-toml'
 
-export type Durability = 'per-write' | 'group-commit-10ms'
+/**
+ * Display label for `mdrv-db config`, nothing more. The engine's fsync
+ * setting is the owning app's call (`fsyncEachWrite` on the `MdrvDb`
+ * constructor); nothing routes this value into an engine.
+ */
+export type Durability = 'per-write'
 
 export interface BackupPolicy {
 	cron: string
@@ -48,8 +53,10 @@ export interface DbConfig {
 	labels?: string[]
 	/** Console display rank, ascending (PATCH /api/fleet/order rewrites densely) */
 	order?: number
+	/** Display label (see `Durability`); not an engine setting */
 	durability?: Durability
 	backup?: BackupPolicy
+	/** Legacy cadence; not read by the daemon (a backup job verifies its own backup) */
 	verify?: 'weekly' | 'daily' | 'off'
 	/** Legacy app-domain table; not read by the CLI or daemon (convention only) */
 	mid?: {
@@ -71,6 +78,7 @@ export interface DbConfig {
 }
 
 export interface MdrvDbConfig {
+	/** Reserved: read by nothing today, typed so existing files still parse */
 	defaults?: { durability?: Durability; verify?: string }
 	sched?: { data_root?: string }
 	db: Record<string, DbConfig>

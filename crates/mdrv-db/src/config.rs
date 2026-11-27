@@ -165,6 +165,11 @@ pub fn run(file: Option<PathBuf>, check: bool, set: Option<String>) -> ExitCode 
                 problems += 1;
             }
         }
+        if !check {
+            println!(
+                "dur = the `durability` label from this file (display only): the engine's fsync setting is the owning app's call"
+            );
+        }
     } else if !check {
         println!("(no [db.*] entries)");
     }

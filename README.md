@@ -123,8 +123,8 @@ Linux, `%APPDATA%\mdrv-db\config.toml` on Windows, `~/Library/Application
 Support/mdrv-db/config.toml` on macOS.
 
 ```toml
-[defaults]
-durability = "per-write" # per-write | group-commit-10ms
+[defaults] # reserved: read by nothing today
+durability = "per-write" # display label only; the engine's fsync setting is the owning app's (fsyncEachWrite)
 verify = "weekly"
 
 [sched]

@@ -42,6 +42,7 @@ EOF
 sed -i "s|\$T|$T|g" "$T/config.toml"
 OUT=$($BIN config 2>&1); check "config render" 0 $?
 expect_contains "config lists t1" "$OUT" "t1"
+expect_contains "config says durability is a label" "$OUT" "display only"
 OUT=$($BIN config --check 2>&1); check "config --check before init" 1 $?
 OUT=$($BIN --config "$T/config.toml" config 2>&1); check "global --config flag" 0 $?
 expect_contains "--config override renders" "$OUT" "Test One"
