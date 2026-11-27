@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 
 META=crates/mdrv-db/Cargo.toml
 WF=.github/workflows/release.yml
-V=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+V=$(scripts/version.sh)
 REPO=$(grep -m1 '^repository = ' Cargo.toml | sed 's/repository = "\(.*\)"/\1/')
 fail=0
 bad() { echo "binstall metadata out of step with $WF: $*" >&2; fail=1; }
@@ -44,8 +44,10 @@ render() { # template, target, archive suffix, binary extension
   out=${out//\{ binary-ext \}/$4}
   printf '%s' "$out"
 }
-mapfile -t TARGETS < <(grep -o 'target: [a-z0-9_-]*' "$WF" | sed 's/target: //' | sort -u)
-for T in "${TARGETS[@]}"; do
+TARGETS=()
+while IFS= read -r t; do TARGETS+=("$t"); done \
+  < <(grep -o 'target: [a-z0-9_-]*' "$WF" | sed 's/target: //' | sort -u)
+for T in ${TARGETS[@]+"${TARGETS[@]}"}; do
   case $T in *windows*) S=.zip; X=.exe ;; *) S=.tar.gz; X= ;; esac
   D=mdrv-db-v$V-$T
   [ "$(render "$PKG_URL" "$T" "$S" "$X")" = "$REPO/releases/download/v$V/$D$S" ] \

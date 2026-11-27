@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # After a release: the tag, the GitHub release, crates.io, the three npm
-# packages and the AUR must all say the same version, and the AUR package must
-# checksum the very crate crates.io holds. Reads public pages only.
+# packages and the AUR must all say the same version, the GitHub release must
+# hold the release assets and nothing else, and the AUR package must checksum
+# the very crate crates.io holds. Reads public pages only.
 #
 #   scripts/release-verify.sh 0.6.5
 set -euo pipefail
@@ -37,13 +38,18 @@ HAVE_TAG=0
 if git rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null; then
   HAVE_TAG=1
   if OUT=$(scripts/tag-check.sh "$TAG" 2>&1); then good "$OUT"
-  else bad "tag $TAG is not a release tag: $(printf '%s' "$OUT" | tr '\n' ';')"; fi
+  else
+    bad "tag $TAG is not a release tag:"
+    printf '%s\n' "$OUT" | sed 's/^/          /' >&2
+  fi
 else
   bad "no tag $TAG in this clone (git fetch --tags)"
 fi
 
 # 2. the GitHub release and its assets: one archive per target of the release
-#    matrix, the two installers and the checksums
+#    matrix, the two installers and the checksums, and no other file (the
+#    workflow downloads artifacts by name pattern, so a stray one would be
+#    noticed here)
 API=${REPO/#https:\/\/github.com\//https://api.github.com/repos/}
 ASSETS=$(get "$API/releases/tags/$TAG" | json '" ".join(sorted(a["name"] for a in d["assets"]))' || true)
 if [ -z "$ASSETS" ]; then
@@ -51,17 +57,27 @@ if [ -z "$ASSETS" ]; then
 else
   WANT="install.sh install.ps1 SHA256SUMS.txt"
   if [ "$HAVE_TAG" = 1 ]; then WF=$(git show "$TAG:.github/workflows/release.yml"); else WF=$(cat .github/workflows/release.yml); fi
-  mapfile -t TARGETS < <(printf '%s\n' "$WF" | grep -o 'target: [a-z0-9_-]*' | sed 's/target: //' | sort -u)
-  for t in "${TARGETS[@]}"; do
+  TARGETS=()
+  while IFS= read -r t; do TARGETS+=("$t"); done \
+    < <(printf '%s\n' "$WF" | grep -o 'target: [a-z0-9_-]*' | sed 's/target: //' | sort -u)
+  for t in ${TARGETS[@]+"${TARGETS[@]}"}; do
     case $t in *windows*) WANT="$WANT mdrv-db-v$V-$t.zip" ;; *) WANT="$WANT mdrv-db-v$V-$t.tar.gz" ;; esac
   done
   read -r -a WANTED <<<"$WANT"
+  read -r -a GIVEN <<<"$ASSETS"
   MISSING=
+  EXTRA=
   for a in "${WANTED[@]}"; do
     case " $ASSETS " in *" $a "*) ;; *) MISSING="$MISSING $a" ;; esac
   done
-  if [ -z "$MISSING" ]; then good "GitHub release has all ${#WANTED[@]} assets"
-  else bad "GitHub release lacks:$MISSING"; fi
+  for a in "${GIVEN[@]}"; do
+    case " $WANT " in *" $a "*) ;; *) EXTRA="$EXTRA $a" ;; esac
+  done
+  if [ -z "$MISSING$EXTRA" ]; then good "GitHub release has all ${#WANTED[@]} assets, and nothing else"
+  else
+    [ -z "$MISSING" ] || bad "GitHub release lacks:$MISSING"
+    [ -z "$EXTRA" ] || bad "GitHub release holds what is no release asset:$EXTRA"
+  fi
 fi
 
 # 3. crates.io: the version, and the checksum of the .crate it serves

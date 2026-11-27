@@ -17,7 +17,7 @@ VER='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
   exit 2
 }
 [ -z "$(git status --porcelain)" ] || { echo "refusing: uncommitted changes. Commit or stash them first:" >&2; git status --short >&2; exit 1; }
-OLD=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+OLD=$(scripts/version.sh)
 
 # succeeds when $1 is a later release than $2: the three numbers, each in turn
 newer() {

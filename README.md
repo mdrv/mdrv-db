@@ -104,7 +104,9 @@ toolchain bound.
 ## Developing
 
 `just` is the one door: `just` lists the recipes, and `prek.toml` only calls
-them, so a commit, a push and CI run the same checks.
+them, so a commit, a push and CI run the same checks. The scripts need bash 4
+or newer and ShellCheck (bash 3.2, the one macOS ships with, is not tested);
+the rest needs `cargo`, `bun` and the pinned Rust toolchain.
 
 ```bash
 just check   # fmt, shellcheck, versions in sync, binstall metadata: what a commit runs
@@ -263,7 +265,7 @@ starting.
 | Backup | A consistent copy: port snapshot, journal copied key by key, every blob as an independent file, a manifest of blake3 digests. Published whole by a rename after the manifest is fsynced. | Not incremental: every blob is copied every time. To another filesystem the blob copy runs under the write lock (writes wait). Not encrypted; the manifest proves integrity, not authenticity. |
 | Concurrency | One owner per data dir (file lock). In the npm addon reads do not queue behind a backup or a verify. | No multi-process or multi-writer access. |
 | Report | Every open, backup, skip and loss leaves an entry (`mdrv-db dump report`). | The report keyspace is capped (64 MB, 30 days): old entries go. `reportExport` returns the oldest `limit` entries. |
-| Schedule | Each job runs at its next occurrence in local time, never before it. A job with one time of day runs once across a fall-back hour. | A run starts at the first poll after its time, not on the second. A job skipped because the owner app is running waits for its next occurrence; nothing retries it in between. |
+| Schedule | Each job runs at its next occurrence in local time, never before it, once it has a recorded state. A job with one time of day runs once across a fall-back hour. | A job with no recorded state yet (just added, or its state file was removed) runs at the first poll. A run starts at the first poll after its time, not on the second. A job skipped because the owner app is running waits for its next occurrence; nothing retries it in between. |
 
 ## Known limitations
 

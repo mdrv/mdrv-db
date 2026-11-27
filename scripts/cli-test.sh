@@ -310,7 +310,10 @@ EOF
 OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon status 2>&1); check "cron alias 'daily' accepted" 0 $?
 expect_contains "alias row rendered" "$OUT" "alias"
 # `hourly` means every hour (it ran at 00:00 daily up to 0.6.4): the next
-# run the daemon stores is less than an hour after the one just made
+# run the daemon stores is an hour away at most. It is measured from now,
+# not from the start of the run: one that straddles the top of the hour
+# would look a few seconds late otherwise. The second of slack is for a
+# clock read in whole seconds.
 cat > "$DCFG" << EOF
 [db.hourly]
 data_dir = "$T/hdb"
@@ -323,7 +326,8 @@ OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon run hourly --once 2>&1); check "cron alia
 J=$(MDRV_DB_CONFIG=$DCFG $BIN daemon status --json 2>&1)
 LAST=$(echo "$J" | grep -o '"last_run_ms": [0-9]*' | grep -o '[0-9]*$')
 NEXT=$(echo "$J" | grep -o '"next_run_ms": [0-9]*' | grep -o '[0-9]*$')
-if [ -n "$LAST" ] && [ -n "$NEXT" ] && [ "$NEXT" -gt "$LAST" ] && [ $((NEXT - LAST)) -le 3600000 ]; then
+NOW=$(( $(date +%s) * 1000 ))
+if [ -n "$LAST" ] && [ -n "$NEXT" ] && [ "$NEXT" -gt "$LAST" ] && [ $((NEXT - NOW)) -le 3601000 ]; then
     ok "alias 'hourly' is due within the hour"
 else
     bad "hourly next run: last=$LAST next=$NEXT"

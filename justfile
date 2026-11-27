@@ -48,7 +48,7 @@ console-check:
 
 # the version Cargo.toml names
 version:
-    @grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2
+    @scripts/version.sh
 
 # seven places and the toolchain pins agree; `just version-check --tag vX.Y.Z` asks the tagged commit instead
 version-check *args:

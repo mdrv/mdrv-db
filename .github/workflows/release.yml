@@ -141,8 +141,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      # by pattern: without it the step takes every artifact of the run, and
+      # on a re-run that includes the npm addons an earlier attempt uploaded,
+      # which would then be hashed and published as release assets
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with: { merge-multiple: true, path: dist }
+        with: { merge-multiple: true, path: dist, pattern: 'dist-*' }
       - name: Attach installers + checksums
         run: |
           cp install.sh install.ps1 dist/
@@ -228,6 +231,7 @@ jobs:
         with:
           merge-multiple: true
           path: packages/db
+          pattern: 'napi-*' # the archives of the CLI are no part of the npm package
       # only_npm bypasses the tag-triggered gate; refuse to publish a version
       # with no matching tag on origin, a tag that is not a release tag, or
       # from a commit other than the one that tag names (the idempotency guard
