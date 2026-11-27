@@ -101,6 +101,46 @@ cargo +1.99.1 install mdrv-db --locked --features turso
 could break the build on a different compiler, and cargo cannot express the
 toolchain bound.
 
+## Developing
+
+`just` is the one door: `just` lists the recipes, and `prek.toml` only calls
+them, so a commit, a push and CI run the same checks.
+
+```bash
+just check   # fmt, shellcheck, versions in sync, binstall metadata: what a commit runs
+just test    # console embed, clippy, unit tests, the CLI suite, the addon smokes
+just gate    # check, then test: what a push runs and what a release must pass
+just citest  # the release binary against a scratch fleet of databases
+```
+
+`prek install` in a clone makes the hooks: `just check` at every commit, and
+at every push the release-tag check, `just gate` and a few file checks (a
+private key, a large file, broken JSON, TOML or YAML). CI runs the same
+scripts.
+
+### Cutting a release
+
+The version is written in seven places (the workspace manifest, `Cargo.lock`,
+three npm manifests, the napi crate's path dependency and the line at the top
+of this README), and the Rust pin in every workflow has to equal
+`rust-toolchain.toml`. `scripts/version-check.sh` compares them all.
+
+```bash
+just publish-dry     # versions, binstall metadata, the crate as crates.io would package it
+just bump 0.6.5      # moves the version, updates Cargo.lock, commits `chore: release v0.6.5`
+just tag             # an annotated tag v0.6.5 on a clean tree, checked the way a push checks it
+git push origin main --follow-tags   # starts the release workflow
+just release-verify 0.6.5            # once the workflow is through: GitHub, crates.io, npm, AUR
+```
+
+A release tag is annotated, and its commit carries the tag's version
+everywhere. The release workflow starts with that check, so a wrong tag fails
+before anything is built or published. Before a push, the hook catches the
+tags on the commits being pushed; a tag pushed on its own starts no local hook
+(that is how prek works), which is why the workflow's first step is the gate
+that counts. The AUR package version takes no hyphen, so a release is always
+X.Y.Z.
+
 ## Shell completion (carapace)
 
 ```bash

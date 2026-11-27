@@ -19,8 +19,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Actions are pinned to commit SHAs (the version is in the comment). The one
-# exception is the toolchain action: its pin is a version, and the release
-# workflow's consistency gate reads that literal.
+# exception is the toolchain action: its pin is a version, and
+# scripts/version-check.sh reads that literal, in every workflow.
 env:
   CARGO_TERM_COLOR: always
 
@@ -41,6 +41,8 @@ jobs:
         run: bash scripts/version-check.sh
       - name: binstall metadata matches the release archives
         run: bash scripts/binstall-check.sh
+      - name: ShellCheck on the scripts
+        run: shellcheck scripts/*.sh install.sh
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -62,19 +64,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-      - name: Build the addon
-        run: |
-          cargo build --release --locked -p mdrv-db-napi
-          cp target/release/libmdrv_db_napi.so packages/db/mdrv-db.linux-x64-gnu.node
-      - name: Smoke (the addon loaded by Bun)
-        run: bun packages/db/smoke.ts
-      # the event kit smoke imports @mdrv/db: link the package in the repo
-      # (no registry copy), so it runs against the addon built above
-      - name: Event kit smoke
-        run: |
-          mkdir -p packages/db-events/node_modules/@mdrv
-          ln -sfn ../../../db packages/db-events/node_modules/@mdrv/db
-          bun packages/db-events/smoke.ts
+      # the same script `just napi` runs: the addon built from this tree,
+      # loaded by Bun, then the event kit's smoke on top of it (it imports
+      # @mdrv/db, linked to the package in the repo, not a registry copy)
+      - name: Build the addon, then the two smokes
+        run: bash scripts/napi-smoke.sh
 
   console:
     name: console build + embed freshness
@@ -87,14 +81,11 @@ jobs:
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
       # the CLI embeds crates/mdrv-db/console-dist: a console change committed
-      # without a rebuild would ship a stale console
-      - name: Rebuild the console and compare with the embedded copy
-        run: |
-          cd packages/console
-          bun install --frozen-lockfile
-          bun run build
-          cd ../..
-          diff -r packages/console/dist crates/mdrv-db/console-dist
+      # without a rebuild would ship a stale console. The script is the one
+      # `just console-check` runs: it rebuilds the last commit in a temporary
+      # directory and compares both copies with what that source builds.
+      - name: Console build + embed freshness
+        run: bash scripts/console-check.sh
 
   audit:
     name: cargo audit

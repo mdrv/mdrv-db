@@ -1,63 +1,26 @@
-# Configuration file for `prek`, a git hook framework written in Rust.
-# See https://prek.j178.dev for more information.
+# mdrv-db's git hooks, run by prek. Every command lives in the justfile; these lines only call it.
+# See https://prek.j178.dev for what a hook may say.
 #:schema https://www.schemastore.org/prek.json
+# `prek install` in a clone makes both shims; nobody has to remember the second hook type.
+default_install_hook_types = ["pre-commit", "pre-push"]
 
 [[repos]]
 repo = "local"
 hooks = [
-  {
-    id = "version-check",
-    name = "manifest versions in sync",
-    entry = "scripts/version-check.sh",
-    language = "system",
-    pass_filenames = false
-  },
-  {
-    id = "yaml-parse",
-    name = "release.yml parses",
-    entry = "python3 -c 'import sys, yaml; yaml.safe_load(open(sys.argv[1]))'",
-    language = "system",
-    files = '^\.github/workflows/.*\.ya?ml$'
-  },
-  {
-    id = "bash-syntax",
-    name = "bash -n shell scripts",
-    entry = "bash -n",
-    language = "system",
-    files = '(^scripts/.*\.sh$|PKGBUILD\.template$)'
-  },
-  {
-    id = "cargo-fmt",
-    name = "cargo fmt --check",
-    entry = "cargo fmt --check",
-    language = "system",
-    pass_filenames = false,
-    files = '\.rs$'
-  },
-  {
-    id = "clippy",
-    name = "cargo clippy -D warnings",
-    entry = "cargo clippy --workspace --all-targets -- -D warnings",
-    language = "system",
-    pass_filenames = false,
-    stages = ["pre-push"],
-    files = '\.rs$'
-  },
-  {
-    id = "clippy-all-features",
-    name = "cargo clippy --all-features -D warnings",
-    entry = "cargo clippy --workspace --all-features --all-targets -- -D warnings",
-    language = "system",
-    pass_filenames = false,
-    stages = ["pre-push"],
-    files = '\.rs$'
-  },
-  {
-    id = "cli-test",
-    name = "cli-test.sh",
-    entry = "bash scripts/cli-test.sh",
-    language = "system",
-    pass_filenames = false,
-    stages = ["pre-push"]
-  }
+  { id = "just-check", name = "just check", entry = "just check", language = "system", pass_filenames = false, stages = ["pre-commit"] },
+  # A push sends commits, so it runs the whole gate. The first of the two
+  # fails fast on a release tag that must not go out.
+  { id = "tag-check", name = "tag-check", entry = "just tag-check", language = "system", pass_filenames = false, stages = ["pre-push"] },
+  { id = "just-gate", name = "just gate", entry = "just gate", language = "system", pass_filenames = false, stages = ["pre-push"] }
+]
+
+[[repos]]
+repo = "builtin"
+hooks = [
+  { id = "check-merge-conflict" },
+  { id = "detect-private-key" },
+  { id = "check-added-large-files" },
+  { id = "check-json" },
+  { id = "check-toml" },
+  { id = "check-yaml" }
 ]
