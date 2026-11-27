@@ -1,24 +1,23 @@
-import { blake3Hex } from './index.js'
+import { Blake3 } from './index.js'
 
 /**
- * @mdrv/db/admin — token-guarded maintenance RPC for owner apps.
+ * @mdrv/db/admin: token-guarded maintenance RPC for owner apps.
  *
- * The maintenance daemon (@mdrv/db-maintenance) never opens engines itself
- * while an owner process is up; it calls this endpoint instead, so backups
- * go through the engine (persist → VACUUM INTO → manifest) with the file
- * lock held by the one process that owns it.
- *
- * Mount it on your Bun.serve fetch (mdrv mode only):
+ * An engine can be open in one process at a time (file lock), so a backup
+ * has to go through the owner. Mount this on the owner's Bun.serve fetch and
+ * point a scheduler at it (`curl` from cron, a tiny script, or anything that
+ * can POST JSON):
  *
  *   import { createMdrvDbAdmin } from '@mdrv/db/admin'
  *   const admin = createMdrvDbAdmin(engine, { token: process.env.MDRV_DB_ADMIN_TOKEN! })
  *   // in fetch: if (url.pathname === '/mdrv/rpc') return admin(req)
  *
  * Security: the token holder may trigger backups to ANY directory and prune
- * the WAL — treat MDRV_DB_ADMIN_TOKEN like a database password. Bind the owner
- * to localhost when the RPC is enabled.
+ * the WAL. Treat MDRV_DB_ADMIN_TOKEN like a database password, and bind the
+ * owner to localhost while the RPC is enabled.
  */
 
+import { createHash, timingSafeEqual } from 'node:crypto'
 export interface AdminEngine {
 	status: unknown
 	backup(destDir: string): Promise<string>
@@ -41,7 +40,7 @@ export interface BackupManifest {
 	created_at: number
 	applied_lsn: number | null
 	entry_schema: number | null
-	mode?: 'online' | 'offline'
+	engine_version?: string
 	files: ManifestEntry[]
 }
 
@@ -60,6 +59,13 @@ function maybeParse(value: string): unknown {
 	}
 }
 
+/** Hash both sides to equal length, then compare without a data-dependent
+ *  branch: a caller cannot learn the token byte by byte from response times. */
+function secretEquals(given: string, want: string): boolean {
+	const digest = (s: string) => createHash('sha256').update(s).digest()
+	return timingSafeEqual(digest(given), digest(want))
+}
+
 /** Handler for POST /mdrv/rpc. Returns undefined for any other request. */
 export function createMdrvDbAdmin(
 	engine: AdminEngine,
@@ -70,7 +76,7 @@ export function createMdrvDbAdmin(
 		if (url.pathname !== '/mdrv/rpc' || req.method !== 'POST') {
 			return json({ ok: false, error: 'not found' }, 404)
 		}
-		if (req.headers.get('x-mdrv-token') !== opts.token) {
+		if (!secretEquals(req.headers.get('x-mdrv-token') ?? '', opts.token)) {
 			return json({ ok: false, error: 'unauthorized' }, 401)
 		}
 		let body: { method?: string; params?: Record<string, unknown> }
@@ -123,6 +129,17 @@ export interface BackupVerifyReport {
  * Works without the engine (no lock needed) — used by the maintenance
  * daemon when the owner is down, and as a post-restore sanity check.
  */
+const HASH_CHUNK = 1024 * 1024
+
+/** BLAKE3 of a file, streamed in 1 MiB slices: a large blob never sits in memory whole. */
+async function blake3HexOfFile(file: Bun.File): Promise<string> {
+	const h = new Blake3()
+	for (let off = 0; off < file.size; off += HASH_CHUNK) {
+		h.update(new Uint8Array(await file.slice(off, off + HASH_CHUNK).arrayBuffer()))
+	}
+	return h.digest()
+}
+
 export async function verifyBackupDir(dir: string): Promise<BackupVerifyReport> {
 	const anomalies: string[] = []
 	const manifestPath = `${dir}/manifest.json`
@@ -151,14 +168,14 @@ export async function verifyBackupDir(dir: string): Promise<BackupVerifyReport> 
 			anomalies.push(`missing: ${entry.path}`)
 			continue
 		}
-		const data = new Uint8Array(await f.arrayBuffer())
-		const hex = blake3Hex(data).slice(0, 32)
+		const hex = (await blake3HexOfFile(f)).slice(0, 32)
 		if (hex !== entry.blake3) anomalies.push(`checksum mismatch: ${entry.path}`)
-		if (data.byteLength !== entry.bytes) {
-			anomalies.push(`size mismatch: ${entry.path} (${data.byteLength} != ${entry.bytes})`)
+		const size = f.size
+		if (size !== entry.bytes) {
+			anomalies.push(`size mismatch: ${entry.path} (${size} != ${entry.bytes})`)
 		}
 		checked++
-		bytes += data.byteLength
+		bytes += size
 	}
 	return { ok: anomalies.length === 0, name: manifest.name ?? null, checked, bytes, anomalies }
 }

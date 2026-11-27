@@ -2,8 +2,9 @@
 //! (Bun's JSON.parse beats deep marshalling), Uint8Array for blobs.
 //! All engine work runs on spawn_blocking — never block the JS thread.
 //!
-//! v2 additions over v1: live/ fleet layout resolution and a streaming
-//! blob upload API (begin/chunk/finish/abort) for large files.
+//! Data dirs: the `<root>/live` fleet layout when present, else the flat
+//! layout. Large blobs go through the streaming upload API
+//! (begin/chunk/finish/abort); large hashes through `Blake3`.
 
 use mdrv_db::blob::BlobUpload;
 use mdrv_db::engine::{Engine, EngineConfig, MutateRequest};
@@ -16,19 +17,34 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Inner {
-    engine: std::sync::Mutex<Option<Engine>>,
+    /// Readers share the engine; writers and `close` take it alone. So a
+    /// long `verify` or `backup` does not hold up a `query` or `status`.
+    engine: std::sync::RwLock<Option<Engine>>,
     uploads: std::sync::Mutex<HashMap<String, BlobUpload>>,
 }
 
 static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl Inner {
+    /// Exclusive: for everything that changes durable state, and `close`.
     fn with<T>(&self, f: impl FnOnce(&Engine) -> Result<T>) -> Result<T> {
-        // a panic inside an earlier call would poison this mutex; surface
+        // a panic inside an earlier call would poison this lock; surface
         // that as a JS error instead of aborting on the next call
         let guard = self
             .engine
-            .lock()
+            .write()
+            .map_err(|_| Error::from_reason("engine lock poisoned by a failed call"))?;
+        match guard.as_ref() {
+            Some(e) => f(e),
+            None => Err(Error::from_reason("engine is closed")),
+        }
+    }
+
+    /// Shared: reads only (query, status, report export, verify).
+    fn with_read<T>(&self, f: impl FnOnce(&Engine) -> Result<T>) -> Result<T> {
+        let guard = self
+            .engine
+            .read()
             .map_err(|_| Error::from_reason("engine lock poisoned by a failed call"))?;
         match guard.as_ref() {
             Some(e) => f(e),
@@ -37,8 +53,67 @@ impl Inner {
     }
 }
 
-/// BLAKE3 of arbitrary bytes, hex — used by TS-side backup verification
-/// (Bun's CryptoHasher has no blake3). Pure function, opens nothing.
+fn open_inner(data_dir: &str, name: &str, fsync_each_write: Option<bool>) -> Result<Inner> {
+    let root = PathBuf::from(data_dir);
+    std::fs::create_dir_all(&root)
+        .map_err(|e| Error::from_reason(format!("mkdir {data_dir}: {e}")))?;
+    // the dir above live/ holds recovery/ (backups): owner-only as well
+    let _ = mdrv_db::private::dir(&root);
+    let live = mdrv_db::live_dir(&root);
+    let port = mdrv_db::TursoPort::open(live.join("app.db")).map_err(Error::from_reason)?;
+    let cfg = EngineConfig {
+        fsync_each_write: fsync_each_write.unwrap_or(true),
+        ..Default::default()
+    };
+    let engine = Engine::open(&live, name, Box::new(port), cfg)
+        .map_err(|e| Error::from_reason(e.to_string()))?;
+    Ok(Inner {
+        engine: std::sync::RwLock::new(Some(engine)),
+        uploads: std::sync::Mutex::new(HashMap::new()),
+    })
+}
+
+/// Incremental BLAKE3, for input too large to hash in one buffer. Feed
+/// `update` in chunks of any size; `digest` equals `blake3Hex` of the whole
+/// input. Pure: opens nothing.
+#[napi]
+#[derive(Default)]
+pub struct Blake3 {
+    inner: std::sync::Mutex<blake3::Hasher>,
+}
+
+#[napi]
+impl Blake3 {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(blake3::Hasher::new()),
+        }
+    }
+
+    /// Hash the next chunk.
+    #[napi]
+    pub fn update(&self, bytes: Uint8Array) -> Result<()> {
+        self.inner
+            .lock()
+            .map_err(|_| Error::from_reason("hasher lock poisoned by a failed call"))?
+            .update(bytes.as_ref());
+        Ok(())
+    }
+
+    /// Hex digest of everything fed so far. The hasher stays usable.
+    #[napi]
+    pub fn digest(&self) -> Result<String> {
+        let h = self
+            .inner
+            .lock()
+            .map_err(|_| Error::from_reason("hasher lock poisoned by a failed call"))?;
+        Ok(h.finalize().to_hex().to_string())
+    }
+}
+
+/// BLAKE3 of a whole buffer, hex (Bun's CryptoHasher has no blake3).
+/// For a file, stream it through a `Blake3` hasher instead.
 #[napi]
 pub fn blake3_hex(bytes: Uint8Array) -> String {
     blake3::hash(bytes.as_ref()).to_hex().to_string()
@@ -51,26 +126,32 @@ pub struct MdrvDb {
 
 #[napi]
 impl MdrvDb {
-    /// Open (or create) a data dir and run recovery-on-open. Uses the
-    /// `<root>/live` fleet layout when present, else the flat layout.
+    /// Open (or create) a data dir and run recovery-on-open, on the JS
+    /// thread: it blocks until recovery is done. `open()` does the same off
+    /// the thread and is the one to reach for. Uses the `<root>/live` fleet
+    /// layout when present, else the flat layout.
     #[napi(constructor)]
     pub fn new(data_dir: String, name: String, fsync_each_write: Option<bool>) -> Result<Self> {
-        let root = PathBuf::from(&data_dir);
-        std::fs::create_dir_all(&root)
-            .map_err(|e| Error::from_reason(format!("mkdir {data_dir}: {e}")))?;
-        let live = mdrv_db::live_dir(&root);
-        let port = mdrv_db::TursoPort::open(live.join("app.db")).map_err(Error::from_reason)?;
-        let cfg = EngineConfig {
-            fsync_each_write: fsync_each_write.unwrap_or(true),
-            ..Default::default()
-        };
-        let engine = Engine::open(&live, &name, Box::new(port), cfg)
-            .map_err(|e| Error::from_reason(e.to_string()))?;
+        let inner = open_inner(&data_dir, &name, fsync_each_write)?;
         Ok(MdrvDb {
-            inner: std::sync::Arc::new(Inner {
-                engine: std::sync::Mutex::new(Some(engine)),
-                uploads: std::sync::Mutex::new(HashMap::new()),
-            }),
+            inner: std::sync::Arc::new(inner),
+        })
+    }
+
+    /// `new()` without blocking the JS thread: recovery can take a while
+    /// when it has a journal to replay. Resolves once the engine is open.
+    #[napi(factory)]
+    pub async fn open(
+        data_dir: String,
+        name: String,
+        fsync_each_write: Option<bool>,
+    ) -> Result<Self> {
+        let inner =
+            tokio::task::spawn_blocking(move || open_inner(&data_dir, &name, fsync_each_write))
+                .await
+                .map_err(|e| Error::from_reason(format!("join error: {e}")))??;
+        Ok(MdrvDb {
+            inner: std::sync::Arc::new(inner),
         })
     }
 
@@ -93,12 +174,13 @@ impl MdrvDb {
         .map_err(|e| Error::from_reason(format!("join error: {e}")))?
     }
 
-    /// Read-only SELECT. Returns rows as JSON array of named-row objects.
+    /// Read-only: one `SELECT` or `VALUES` statement, bare or behind a
+    /// `WITH` clause. Returns rows as a JSON array of named-row objects.
     #[napi]
     pub async fn query(&self, sql: String, params_json: Option<String>) -> Result<String> {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
-            inner.with(|e| {
+            inner.with_read(|e| {
                 let params: Vec<PortValue> = match params_json {
                     Some(s) if !s.is_empty() => serde_json::from_str(&s)
                         .map_err(|e| Error::from_reason(format!("bad params json: {e}")))?,
@@ -228,7 +310,7 @@ impl MdrvDb {
     /// Absolute path of a stored blob (for Bun.file() serving). Read-only.
     #[napi]
     pub fn get_blob_path(&self, hash_hex: String) -> Result<Option<String>> {
-        self.inner.with(|e| {
+        self.inner.with_read(|e| {
             let p = e.blobs.final_path(&hash_hex);
             Ok(if p.is_file() {
                 Some(p.display().to_string())
@@ -266,12 +348,13 @@ impl MdrvDb {
         })
     }
 
-    /// Export report entries since ts_ms as JSON array.
+    /// Export report entries since `since_ms` (oldest first, up to `limit`,
+    /// default 1000) as a JSON array.
     #[napi]
     pub async fn report_export(&self, since_ms: i64, limit: Option<u32>) -> Result<String> {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
-            inner.with(|e| {
+            inner.with_read(|e| {
                 let out = e
                     .report_export(since_ms, limit.unwrap_or(1000) as usize)
                     .map_err(|e| Error::from_reason(e.to_string()))?;
@@ -283,7 +366,9 @@ impl MdrvDb {
         .map_err(|e| Error::from_reason(format!("join error: {e}")))?
     }
 
-    /// Full backup into dest dir (VACUUM INTO + blobs + fjall + manifest).
+    /// Full backup into `dest_dir` (port snapshot + journal snapshot +
+    /// blobs + manifest, published whole). Resolves with the manifest JSON.
+    /// Writes wait for it; reads do not.
     #[napi]
     pub async fn backup(&self, dest_dir: String) -> Result<String> {
         let inner = self.inner.clone();
@@ -304,7 +389,7 @@ impl MdrvDb {
     pub async fn verify(&self) -> Result<String> {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
-            inner.with(|e| {
+            inner.with_read(|e| {
                 let out = mdrv_db::verify::run(e).map_err(|e| Error::from_reason(e.to_string()))?;
                 serde_json::to_string(&out)
                     .map_err(|e| Error::from_reason(format!("serialize: {e}")))
@@ -334,7 +419,7 @@ impl MdrvDb {
     #[napi(getter)]
     pub fn status(&self) -> String {
         self.inner
-            .with(|e| {
+            .with_read(|e| {
                 serde_json::to_string(&e.status())
                     .map_err(|e| Error::from_reason(format!("serialize: {e}")))
             })
@@ -348,7 +433,7 @@ impl MdrvDb {
         tokio::task::spawn_blocking(move || {
             let mut guard = inner
                 .engine
-                .lock()
+                .write()
                 .map_err(|_| Error::from_reason("engine lock poisoned by a failed call"))?;
             if let Some(e) = guard.as_ref() {
                 e.persist_sync_all()

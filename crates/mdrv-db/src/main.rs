@@ -123,6 +123,7 @@ fn restore_copy(backup_dir: &std::path::Path, data_dir: &std::path::Path) -> Res
     }
     let live = data_dir.join("live");
     std::fs::create_dir_all(&live).map_err(|e| e.to_string())?;
+    let _ = mdrv_db::private::dir(&live);
     std::fs::copy(backup_dir.join("app.db"), live.join("app.db")).map_err(|e| e.to_string())?;
     let fj = copy_dir(&backup_dir.join("fjall"), &live.join("fjall"))?;
     let blobs = if backup_dir.join("blobs").is_dir() {
@@ -444,9 +445,14 @@ fn main() -> ExitCode {
         Cmd::Init { data_dir } => {
             let live = data_dir.join("live");
             let recovery = data_dir.join("recovery");
-            for d in [&live, &recovery] {
+            for d in [&data_dir, &live, &recovery] {
                 if let Err(e) = std::fs::create_dir_all(d) {
                     eprintln!("cannot create {d:?}: {e}");
+                    return ExitCode::from(1);
+                }
+                // owner-only: another account cannot read the database or its backups
+                if let Err(e) = mdrv_db::private::dir(d) {
+                    eprintln!("cannot make {d:?} owner-only: {e}");
                     return ExitCode::from(1);
                 }
             }

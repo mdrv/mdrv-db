@@ -1298,4 +1298,20 @@ mod tests {
         drop(e);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[cfg(unix)]
+    #[test]
+    fn engine_and_backup_dirs_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, mut e) = fresh("private-dirs");
+        let mode =
+            |p: &std::path::Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700, "the engine root");
+        seed_for_backup(&e);
+        let dest = dir.join("recovery").join("9-offline");
+        crate::backup::run(&e, &dest).expect("backup");
+        assert_eq!(mode(&dest), 0o700, "the backup dir");
+        assert_eq!(mode(&dest.join("manifest.json")), 0o600, "the manifest");
+        e.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

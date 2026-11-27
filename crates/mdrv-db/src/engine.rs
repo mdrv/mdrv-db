@@ -214,6 +214,9 @@ impl Engine {
     ) -> Result<Engine, MdrvDbError> {
         let root = root.as_ref().to_path_buf();
         std::fs::create_dir_all(&root)?;
+        // Owner-only from now on. A directory we cannot narrow (not ours) is
+        // reported at the end of open, once the report keyspace exists.
+        let perms = crate::private::dir(&root);
         let fjall_dir = root.join("fjall");
 
         let db = Database::builder(&fjall_dir).open()?;
@@ -273,6 +276,18 @@ impl Engine {
             recovery: std::sync::OnceLock::new(),
         };
 
+        if let Err(e) = perms {
+            // level 2: the data is readable by other accounts on this machine
+            let _ = engine.report(
+                2,
+                "dir.not_private",
+                Some(serde_json::json!({
+                    "path": engine.root.display().to_string(),
+                    "error": e.to_string(),
+                    "hint": "chmod 700 the data dir",
+                })),
+            );
+        }
         let rec = engine.recover()?;
         let _ = engine.recovery.set(rec.clone());
         engine.sweep_staging_guarded();

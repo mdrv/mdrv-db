@@ -14,6 +14,9 @@ check() { # desc, expected_exit, actual_exit
 expect_contains() { # desc, haystack, needle
   if printf '%s' "$2" | grep -q "$3"; then ok "$1"; else bad "$1 (missing: $3)"; fi
 }
+expect_fixed() { # desc, haystack, literal (expect_contains takes a regex: `*` and friends differ)
+  if printf '%s\n' "$2" | grep -qF -- "$3"; then ok "$1"; else bad "$1 (missing: $3)"; fi
+}
 
 rm -rf "$T" "$S"; mkdir -p "$T"
 
@@ -23,7 +26,7 @@ OUT=$($BIN completion print 2>&1) && expect_contains "completion print spec" "$O
 OUT=$($BIN completion print --shell zsh 2>&1) && expect_contains "completion print --shell zsh" "$OUT" "#compdef mdrv-db" || bad "completion print --shell zsh failed"
 if $BIN carapace install >/dev/null 2>&1; then bad "carapace subcommand should be gone"; else ok "carapace subcommand removed"; fi
 OUT=$($BIN --help 2>&1)
-for sub in init info dump verify backup restore rebuild repair checkpoint prune config completion blob selftest; do
+for sub in init info dump verify backup restore rebuild repair checkpoint prune config daemon completion blob selftest; do
   expect_contains "help lists '$sub'" "$OUT" "$sub"
 done
 
@@ -53,6 +56,28 @@ expect_contains "init prints name from config" "$OUT" "name 't1'"
 [ -d "$T/t1/live/fjall" ] && ok "init created live/fjall" || bad "init missing live/fjall"
 [ -d "$T/t1/recovery" ] && ok "init created recovery/" || bad "init missing recovery/"
 OUT=$($BIN config --check 2>&1); check "config --check after init" 0 $?
+[ "$(stat -c %a "$T/t1")" = 700 ] && ok "init makes the data dir owner-only" || bad "data dir mode $(stat -c %a "$T/t1")"
+[ "$(stat -c %a "$T/t1/live")" = 700 ] && ok "init makes live/ owner-only" || bad "live mode $(stat -c %a "$T/t1/live")"
+[ "$(stat -c %a "$T/t1/recovery")" = 700 ] && ok "init makes recovery/ owner-only" || bad "recovery mode"
+
+# --- 2b. config --set: typed values, quoted strings, bare words, arrays
+cat > "$T/set.toml" << 'EOF'
+# fleet header
+[db.app1]
+name = "One"
+EOF
+S() { $BIN config --file "$T/set.toml" --set "$1" >/dev/null 2>&1; }
+S 'db.app1.backup.cron="30 3 * * *"'; check "config --set quoted string" 0 $?
+S 'db.app1.backup.cron=30 3 * * *'; check "config --set bare string" 0 $?
+expect_fixed "bare value kept verbatim" "$(cat "$T/set.toml")" 'cron = "30 3 * * *"'
+S 'db.app1.labels=[school, generation 2026]'; check "config --set bare array" 0 $?
+expect_fixed "bare array is a string array" "$(cat "$T/set.toml")" 'labels = ["school", "generation 2026"]'
+S 'db.app1.backup.retention_days=14'; check "config --set integer" 0 $?
+expect_contains "integer typed" "$(cat "$T/set.toml")" 'retention_days = 14'
+S 'db.app1.title=My App'; check "config --set bare word" 0 $?
+expect_contains "header comment survives --set" "$(cat "$T/set.toml")" '# fleet header'
+[ "$(stat -c %a "$T/set.toml")" = 600 ] && ok "config written owner-only" || bad "config mode $(stat -c %a "$T/set.toml")"
+[ ! -e "$T/set.toml.tmp" ] && ok "config --set leaves no temp file" || bad "temp file left behind"
 
 # --- 4. selftest (crash matrix: 8 scenarios)
 OUT=$($BIN selftest "$S" 2>&1); RC=$?
@@ -90,6 +115,8 @@ OUT=$($BIN backup "$DB" 2>&1); check "backup default dest" 0 $?
 BK=$(printf '%s\n' "$OUT" | grep -o '/tmp/mdrv-db-selftest/[^ ]*recovery/[0-9]*-offline' | head -1)
 [ -n "$BK" ] && ok "backup dest resolved: $BK" || bad "no backup dest parsed"
 [ -f "$BK/manifest.json" ] && ok "manifest.json exists" || bad "missing manifest.json"
+[ "$(stat -c %a "$BK")" = 700 ] && ok "backup dir is owner-only" || bad "backup dir mode $(stat -c %a "$BK")"
+[ "$(stat -c %a "$BK/manifest.json")" = 600 ] && ok "manifest.json is owner-only" || bad "manifest mode $(stat -c %a "$BK/manifest.json")"
 OUT=$($BIN verify "$BK" 2>&1); check "verify backup dir" 0 $?
 expect_contains "backup verify checked files" "$OUT" '"files"'
 # tamper
@@ -142,6 +169,7 @@ OUT=$(MDRV_DB_CONFIG=$DCFG $BIN init "$T/dtest" 2>&1); check "daemon: init dtest
 OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon run dtest --once 2>&1); check "daemon run --once" 0 $?
 expect_contains "daemon job reports ok" "$OUT" "\[dtest\] ok"
 [ -f "$T/dtest/daemon-state.json" ] && ok "daemon state written" || bad "daemon state missing"
+[ "$(stat -c %a "$T/dtest/daemon-state.json")" = 600 ] && ok "daemon state is owner-only" || bad "daemon-state mode $(stat -c %a "$T/dtest/daemon-state.json")"
 OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon status 2>&1); check "daemon status" 0 $?
 expect_contains "status shows dtest" "$OUT" "dtest"
 expect_contains "status --json emits rows" "$(MDRV_DB_CONFIG=$DCFG $BIN daemon status --json 2>&1)" '"slug": "dtest"'
@@ -185,6 +213,15 @@ expect_contains "bad cron message" "$OUT" "bad cron"
 OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon status 2>&1); check "status rejects bad cron" 1 $?
 OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon run ghost --once 2>&1); check "unknown slug rejected" 1 $?
 
+# daemon install only prints the systemctl steps; the unit it writes stops gently
+OUT=$(XDG_CONFIG_HOME="$T/xdgi" $BIN daemon install 2>&1); check "daemon install" 0 $?
+UNIT="$T/xdgi/systemd/user/mdrv-db.service"
+expect_contains "install names the unit" "$OUT" "unit written"
+expect_contains "install leaves enabling to systemctl" "$OUT" "systemctl --user enable --now mdrv-db"
+expect_contains "unit: NoNewPrivileges" "$(cat "$UNIT" 2>/dev/null)" "NoNewPrivileges=yes"
+expect_contains "unit: PrivateTmp" "$(cat "$UNIT" 2>/dev/null)" "PrivateTmp=yes"
+expect_contains "unit: waits for a running job" "$(cat "$UNIT" 2>/dev/null)" "TimeoutStopSec=120"
+
 # --- daemon server mode (REST + SSE + console) ---
 # fresh config: [db.bad] from the bad-cron section would abort boot
 cat > "$DCFG" << EOF
@@ -227,7 +264,22 @@ if command -v curl >/dev/null; then
     # them client-side and the bug would not be exercised)
     check "console traversal blocked" 0 0
     [ "$(curl -s --path-as-is -o /dev/null -w '%{http_code}' $B/../../../../../etc/passwd)" = 404 ] || { echo FAIL: traversal; FAIL=$((FAIL+1)); }
-    kill $DPID 2>/dev/null; wait $DPID 2>/dev/null
+    # SIGTERM with a console stream open: the stream ends by itself and the
+    # daemon exits (it neither waits on the stream nor hangs on it)
+    curl -s -N -b "$T/jar" "$B/api/events" > "$T/sse-stop.txt" &
+    CPID=$!
+    sleep 0.5
+    T0=$SECONDS
+    kill -TERM $DPID
+    STOPPED=no
+    for _ in $(seq 1 40); do
+        kill -0 $DPID 2>/dev/null || { STOPPED=yes; break; }
+        sleep 0.25
+    done
+    if [ $STOPPED = yes ]; then ok "SIGTERM stops the daemon with a console stream open"; else bad "daemon alive 10s after SIGTERM"; fi
+    wait $DPID 2>/dev/null
+    expect_contains "the open stream ends with a stopping event" "$(cat "$T/sse-stop.txt" 2>/dev/null)" '"type":"stopping"'
+    kill $CPID 2>/dev/null; wait $CPID 2>/dev/null
 else
     echo "skip: curl not available"
 fi

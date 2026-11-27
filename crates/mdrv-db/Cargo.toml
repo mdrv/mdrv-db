@@ -29,6 +29,7 @@ tokio = { workspace = true, optional = true }
 axum = { workspace = true }
 tokio-stream = { workspace = true }
 fs4 = { workspace = true }
+getrandom = { workspace = true }
 include_dir = { workspace = true }
 regex = { workspace = true }
 fjall = { workspace = true }

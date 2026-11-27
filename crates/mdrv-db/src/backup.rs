@@ -59,6 +59,8 @@ pub fn run(engine: &Engine, dest: impl AsRef<Path>) -> Result<BackupOutcome, Mdr
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    fs::create_dir_all(&tmp)?;
+    crate::private::dir(&tmp)?; // a backup is data: owner-only
     fs::create_dir_all(tmp.join("blobs"))?;
     // Removes the partial dir on every early return and on unwind.
     let mut work = Partial(Some(tmp.clone()));
@@ -451,13 +453,9 @@ fn stream_hash(
     })
 }
 
-/// Write a file and fsync it before anyone can read it.
+/// Write a file, owner-only, and fsync it before anyone can read it.
 fn write_synced(path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), MdrvDbError> {
-    use std::io::Write;
-    let mut f = fs::File::create(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    Ok(())
+    Ok(crate::private::write_synced(path.as_ref(), bytes)?)
 }
 
 /// fsync every directory under `dir` (bottom-up) and, with `files`, every

@@ -30,9 +30,14 @@ export interface ExecuteOutcome {
 }
 
 export declare class MdrvDb {
-	/** Opens (or creates) the data dir; uses <dir>/live when it exists (nested fleet layout; legacy flat dirs still open). */
+	/** Opens (or creates) the data dir; uses <dir>/live when it exists (nested fleet layout; legacy flat dirs still open).
+	 *  Blocks the JS thread until recovery-on-open is done. On unix the data dir is made owner-only (0700). */
 	constructor(dataDir: string, name: string, fsyncEachWrite?: boolean)
+	/** The constructor off the JS thread: recovery-on-open can take a while when there is a journal to replay.
+	 *  Resolves with an open engine. Same arguments as the constructor. */
+	static open(dataDir: string, name: string, fsyncEachWrite?: boolean): Promise<MdrvDb>
 	execute(requestJson: string): Promise<string>
+	/** Read-only: one SELECT or VALUES statement, bare or behind a WITH clause. Anything else is a usage error. */
 	query(sql: string, paramsJson?: string): Promise<string>
 	bootstrap(statementsJson: string): Promise<void>
 	/** Whole-buffer stage for Op.BlobPut. Stream large files instead.
@@ -49,6 +54,7 @@ export declare class MdrvDb {
 	deleteBlob(hashHex: string): Promise<boolean>
 	report(level: number, event: string, dataJson?: string): void
 	reportExport(sinceMs: number, limit?: number): Promise<string>
+	/** Resolves with the manifest JSON. Writes wait for a backup; queries and status do not. */
 	backup(destDir: string): Promise<string>
 	verify(): Promise<string>
 	checkpoint(compact?: boolean): Promise<string>
@@ -56,6 +62,15 @@ export declare class MdrvDb {
 	close(): Promise<void>
 }
 
-/** BLAKE3 of bytes as hex (Bun's CryptoHasher has no blake3). Pure, opens nothing.
+/** BLAKE3 of a whole buffer as hex (Bun's CryptoHasher has no blake3). Pure, opens nothing.
  *  NOT the blob address: putBlob returns SHA-256 hex. */
 export declare function blake3Hex(bytes: Uint8Array): string
+
+/** Incremental BLAKE3 for input too large for one buffer (files): feed
+ *  `update` in chunks of any size, `digest` equals blake3Hex of the whole input. */
+export declare class Blake3 {
+	constructor()
+	update(bytes: Uint8Array): void
+	/** Hex digest of everything fed so far. The hasher stays usable. */
+	digest(): string
+}

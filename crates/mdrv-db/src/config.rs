@@ -242,15 +242,14 @@ fn apply_set(text: &str, key: &str, val: &str) -> Result<String, String> {
     Ok(doc.to_string())
 }
 
-/// Values for `--set`: `true`/`false`, integers, `["a", "b"]` string
-/// arrays, anything else verbatim as a string.
+/// Values for `--set`: what TOML can type is taken typed (`true`, `7`,
+/// `1.5`, `"text"`, `["a", "b"]`, `{ x = 1 }`, a date). A bracketed list of
+/// bare words becomes an array of strings (`[school, generation 2026]`).
+/// Anything else is a string, verbatim.
 fn parse_value(val: &str) -> toml_edit::Item {
     let v = val.trim();
-    if v == "true" || v == "false" {
-        return toml_edit::Item::Value((v == "true").into());
-    }
-    if let Ok(i) = v.parse::<i64>() {
-        return toml_edit::Item::Value(i.into());
+    if let Ok(value) = v.parse::<toml_edit::Value>() {
+        return toml_edit::Item::Value(value);
     }
     if v.starts_with('[') && v.ends_with(']') {
         let mut arr = toml_edit::Array::new();
@@ -266,16 +265,29 @@ fn parse_value(val: &str) -> toml_edit::Item {
     toml_edit::Item::Value(val.into())
 }
 
-/// Rewrite the per-slug display rank (`order = N`) for a whole fleet.
-/// `ranks` maps slug -> position; missing slug tables are created.
+/// How long `write_locked` waits for the lock before it gives up.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Serialize config-file writes. The CLI (`config --set`) and the console
 /// (meta/order PATCHes) can mutate the same file concurrently — without a
 /// lock, whole-document read-modify-write loses updates. Takes an flock on
-/// `<path>.lock`, re-reads the current text under the lock, lets `f` produce
-/// the new text, then replaces the file atomically (temp + rename) so a
-/// crash mid-write cannot leave a truncated config.
+/// `<path>.lock` (waiting up to `wait`: the other writer holds it for
+/// milliseconds), re-reads the current text under the lock, lets `f` produce
+/// the new text, then replaces the file atomically: the new text is fsynced
+/// in a temp file first and the directory entry after the rename, so a
+/// crash mid-write can leave neither a truncated config nor a renamed-but-
+/// empty one.
 pub(crate) fn write_locked(
     path: &Path,
+    f: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<(), String> {
+    write_locked_with(path, LOCK_WAIT, f)
+}
+
+fn write_locked_with(
+    path: &Path,
+    wait: std::time::Duration,
     f: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<(), String> {
     let lock_path = PathBuf::from(format!("{}.lock", path.display()));
@@ -289,23 +301,57 @@ pub(crate) fn write_locked(
         .write(true)
         .open(&lock_path)
         .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
-    // std file locking (Rust >= 1.89)
-    file.try_lock()
-        .map_err(|_| format!("another writer holds {}", lock_path.display()))?;
+    // std file locking (Rust >= 1.89). A held lock is a writer mid-flight,
+    // not a conflict: poll until it is released.
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if waited < wait => {
+                std::thread::sleep(LOCK_POLL);
+                waited += LOCK_POLL;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "another writer has held {} for over {} ms",
+                    lock_path.display(),
+                    wait.as_millis()
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("cannot lock {}: {e}", lock_path.display()));
+            }
+        }
+    }
     let res = (|| {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let out = f(&text)?;
         let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-        std::fs::write(&tmp, out).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
-            .map_err(|e| format!("cannot rename into {}: {e}", path.display()))?;
+        let written = mdrv_db::private::write_synced(&tmp, out.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot rename into {}: {e}", path.display()));
+        }
+        // the rename itself is not durable until the directory is
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        mdrv_db::blob::sync_dir(dir).map_err(|e| format!("cannot fsync {}: {e}", dir.display()))?;
         Ok(())
     })();
     let _ = file.unlock();
     res
 }
 
+/// Rewrite the per-slug display rank (`order = N`) for a whole fleet.
+/// `ranks` maps slug -> position; missing slug tables are created.
 pub fn set_slug_orders(path: &Path, ranks: &[(String, i64)]) -> Result<(), String> {
     write_locked(path, |text| {
         let mut doc: toml_edit::DocumentMut = text
@@ -454,5 +500,81 @@ mod tests {
         assert!(text.contains("# ap26 is the busiest"));
         assert!(text.contains("order = 1"));
         assert!(text.contains("order = 0"));
+    }
+    #[test]
+    fn set_takes_toml_values_typed_and_bare_words_as_text() {
+        let out = apply_set(SAMPLE, "db.ap26.limit", "1.5").expect("set");
+        assert!(out.contains("limit = 1.5"));
+        let out = apply_set(&out, "db.ap26.cron", "\"30 3 * * *\"").expect("set");
+        assert!(out.contains("cron = \"30 3 * * *\""));
+        // the same text bare is not a TOML value: kept verbatim, as a string
+        let out = apply_set(&out, "db.ap26.cron", "30 3 * * *").expect("set");
+        assert!(out.contains("cron = \"30 3 * * *\""));
+        let out =
+            apply_set(&out, "db.ap26.labels", "[\"school\", \"generation 2026\"]").expect("set");
+        assert!(out.contains("labels = [\"school\", \"generation 2026\"]"));
+        // a bracketed list of bare words is an array of strings too
+        let out = apply_set(&out, "db.ap26.tags", "[school, generation 2026]").expect("set");
+        assert!(out.contains("tags = [\"school\", \"generation 2026\"]"));
+        let out = apply_set(&out, "db.ap26.flag", "false").expect("set");
+        assert!(out.contains("flag = false"));
+    }
+
+    fn lock_dir(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::fs::File) {
+        let dir =
+            std::env::temp_dir().join(format!("mdrv-config-lock-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let p = dir.join("fleet.toml");
+        std::fs::write(&p, "a = 1\n").expect("write");
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("fleet.toml.lock"))
+            .expect("lock file");
+        (dir, p, holder)
+    }
+
+    #[test]
+    fn write_locked_waits_for_a_writer_in_flight() {
+        let (dir, p, holder) = lock_dir("wait");
+        holder.try_lock().expect("held");
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            drop(holder); // releases the lock
+        });
+        write_locked(&p, |t| Ok(format!("{t}b = 2\n"))).expect("waited, then wrote");
+        assert_eq!(std::fs::read_to_string(&p).expect("read"), "a = 1\nb = 2\n");
+        assert!(
+            !dir.join("fleet.toml.tmp").exists(),
+            "no temp file left behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_locked_gives_up_when_the_lock_stays_held() {
+        let (dir, p, holder) = lock_dir("held");
+        holder.try_lock().expect("held");
+        let err = write_locked_with(&p, std::time::Duration::from_millis(120), |_| {
+            Ok(String::new())
+        })
+        .expect_err("the lock is held");
+        assert!(err.contains("over 120 ms"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&p).expect("read"),
+            "a = 1\n",
+            "untouched"
+        );
+        assert!(
+            !dir.join("fleet.toml.tmp").exists(),
+            "no temp file left behind"
+        );
+        drop(holder);
+        write_locked_with(&p, std::time::Duration::ZERO, |t| Ok(format!("{t}c = 3\n")))
+            .expect("free again");
+        assert_eq!(std::fs::read_to_string(&p).expect("read"), "a = 1\nc = 3\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

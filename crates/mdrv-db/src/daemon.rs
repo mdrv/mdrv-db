@@ -396,7 +396,8 @@ fn run_job(j: &Job) -> JobOut {
 
 fn save_state(j: &Job, st: &State) {
     if let Ok(text) = serde_json::to_string_pretty(st) {
-        let _ = std::fs::write(j.data_dir.join("daemon-state.json"), text);
+        let _ =
+            mdrv_db::private::write_synced(&j.data_dir.join("daemon-state.json"), text.as_bytes());
     }
 }
 
@@ -631,7 +632,25 @@ pub fn status(slug: Option<&str>, json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The systemd user unit. SIGTERM is handled by the daemon (it stops
+/// scheduling and lets a running job finish), so the stop only needs a
+/// generous timeout, not a different signal.
+fn unit_text(exe: &Path) -> String {
+    format!(
+        "[Unit]\nDescription=mdrv-db fleet daemon (scheduled backups)\nAfter=local-fs.target\n\n\
+         [Service]\nExecStart=\"{}\" daemon run\nRestart=on-failure\nRestartSec=10\n\
+         KillMode=mixed\nTimeoutStopSec=120\nNoNewPrivileges=yes\nPrivateTmp=yes\n\n\
+         [Install]\nWantedBy=default.target\n",
+        exe.display()
+    )
+}
+
 pub fn install() -> ExitCode {
+    if !cfg!(target_os = "linux") {
+        eprintln!("`daemon install` writes a systemd user unit, which is Linux-only;");
+        eprintln!("elsewhere run `mdrv-db daemon run` from your service manager.");
+        return ExitCode::from(2);
+    }
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => {
@@ -648,12 +667,7 @@ pub fn install() -> ExitCode {
         eprintln!("cannot create {dir:?}: {e}");
         return ExitCode::from(1);
     }
-    let unit = format!(
-        "[Unit]\nDescription=mdrv-db fleet daemon (scheduled backups)\nAfter=local-fs.target\n\n\
-         [Service]\nExecStart={} daemon run\nRestart=on-failure\nRestartSec=10\n\n\
-         [Install]\nWantedBy=default.target\n",
-        exe.display()
-    );
+    let unit = unit_text(&exe);
     let path = dir.join("mdrv-db.service");
     match std::fs::write(&path, unit) {
         Ok(_) => {
@@ -683,5 +697,22 @@ mod tests {
         assert_eq!(backup_ts("999"), None);
         assert_eq!(backup_ts("not-a-backup"), None);
         assert_eq!(backup_ts("123-backup"), None);
+    }
+    #[test]
+    fn unit_stops_gently_and_is_hardened() {
+        let u = unit_text(Path::new("/opt/mdrv-db/bin/mdrv-db"));
+        assert!(u.starts_with("[Unit]\n"), "a unit file");
+        for want in [
+            "ExecStart=\"/opt/mdrv-db/bin/mdrv-db\" daemon run",
+            "KillMode=mixed",
+            "TimeoutStopSec=120",
+            "NoNewPrivileges=yes",
+            "PrivateTmp=yes",
+            "WantedBy=default.target",
+        ] {
+            assert!(u.contains(want), "the unit lacks {want:?}");
+        }
+        // the daemon handles SIGTERM itself: the default stop signal is right
+        assert!(!u.contains("KillSignal="));
     }
 }

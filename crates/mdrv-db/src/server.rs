@@ -11,6 +11,7 @@
 //!   GET  /api/version              -> binary version (authed)
 //!   GET  /healthz                  -> liveness probe (no auth)
 //!   GET  /api/events               -> SSE: job.started / job.finished / status
+//!                                    (the stream ends with a `stopping` event)
 //!   PATCH /api/slugs/{slug}/meta  -> set title/description/labels (config edit)
 //!   PATCH /api/fleet/order        -> move a slug up/down (config edit)
 //!
@@ -35,6 +36,11 @@ static CONSOLE: include_dir::Dir = include_dir::include_dir!("$CARGO_MANIFEST_DI
 
 const COOKIE: &str = "mdrv_db_session";
 
+/// The stop sequence publishes two events on purpose: the first reaches
+/// every open console, the second only wakes the streams (see `events`).
+const STOPPING_EVENT: &str = r#"{"type":"stopping"}"#;
+const STOP_WAKE_EVENT: &str = r#"{"type":"stopping.wake"}"#;
+
 pub(crate) struct App {
     jobs: RwLock<Vec<Job>>,
     config_path: PathBuf,
@@ -46,8 +52,35 @@ pub(crate) struct App {
     /// while the blocking job runs)
     running: Mutex<HashSet<String>>,
     console: Option<PathBuf>,
+    /// Flips to true when the stop signal arrives; every event stream ends
+    /// with it, so an open console tab cannot hold the server open.
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     #[allow(dead_code)]
     lock: std::fs::File,
+}
+
+/// The first of ctrl-c (SIGINT) and SIGTERM.
+async fn stop_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            // no signal stream here (a restricted container): ctrl-c remains
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 /// Slugs whose cron job should run now: cron'd, not already in flight, and
@@ -70,21 +103,12 @@ fn due_jobs(
         .collect()
 }
 
+/// `n` random bytes as hex, from the operating system's random source
+/// (every platform; there is no weaker fallback on purpose: without a
+/// random source there is no session id worth issuing).
 fn urandom_hex(n: usize) -> String {
-    use std::io::Read;
     let mut buf = vec![0u8; n];
-    let ok = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .is_ok();
-    if !ok {
-        // Fallback: address-space + time entropy (localhost-only surface).
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0) as u64
-            ^ (&buf as *const _ as u64);
-        buf[..8].copy_from_slice(&t.to_le_bytes());
-    }
+    getrandom::fill(&mut buf).expect("OS random source");
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -739,20 +763,41 @@ async fn events(AxState(app): AxState<Arc<App>>, headers: HeaderMap) -> Response
             .into_response();
     }
     let rx = app.events.subscribe();
-    let first = Event::default().data(snapshot(&app).to_string());
+    let first = snapshot(&app).to_string();
     let app2 = app.clone();
+    // event bodies (JSON) as strings; the heartbeat is an empty body
     let stream = BroadcastStream::new(rx).filter_map(move |x| match x {
-        Ok(data) => Some(Ok(Event::default().data(data))),
+        Ok(data) => Some(Ok::<String, std::convert::Infallible>(data)),
         Err(_) => {
             // the only recv error is Lagged: resync with a full snapshot so
             // the client cannot silently keep a stale fleet view
-            Some(Ok(Event::default().data(snapshot(&app2).to_string())))
+            Some(Ok(snapshot(&app2).to_string()))
         }
     });
     let hb = IntervalStream::new(tokio::time::interval(std::time::Duration::from_secs(15)))
-        .map(|_| Ok::<_, std::convert::Infallible>(Event::default().comment("ping")));
+        .map(|_| Ok::<String, std::convert::Infallible>(String::new()));
     let merged = tokio_stream::StreamExt::merge(stream, hb);
-    Sse::new(tokio_stream::once(Ok::<_, std::convert::Infallible>(first)).chain(merged))
+    let stopped = app.shutdown_tx.subscribe();
+    let bodies = tokio_stream::once(Ok::<String, std::convert::Infallible>(first))
+        .chain(merged)
+        // The stream ends at the stop signal. The flag is only looked at
+        // when a body comes by, so the stop is published as two events: the
+        // `stopping` event (which passes, the client learns why the stream
+        // ends) and a wake-up right behind it (which does not).
+        .take_while(move |item| {
+            let body: &str = item.as_deref().unwrap_or("");
+            body == STOPPING_EVENT || !*stopped.borrow()
+        })
+        .map(|item| {
+            item.map(|body| {
+                if body.is_empty() {
+                    Event::default().comment("ping")
+                } else {
+                    Event::default().data(body)
+                }
+            })
+        });
+    Sse::new(bodies)
         .keep_alive(KeepAlive::default())
         .into_response()
 }
@@ -773,6 +818,8 @@ pub(crate) fn serve(opts: Opts) -> Result<(), String> {
     // the per-OS default (~/.local/share/mdrv-db) may not exist yet.
     std::fs::create_dir_all(&opts.data_root)
         .map_err(|e| format!("cannot create data root {}: {e}", opts.data_root.display()))?;
+    // fleet data lives under it: owner-only (best effort, the dir may be shared)
+    let _ = mdrv_db::private::dir(&opts.data_root);
     let lock_path = opts.data_root.join(".mdrv-db-daemon.lock");
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -801,6 +848,8 @@ pub(crate) fn serve(opts: Opts) -> Result<(), String> {
     let port = opts.port.unwrap_or(8300);
 
     let (tx, _) = tokio::sync::broadcast::channel::<String>(256);
+    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let stop_tx = shutdown_tx.clone();
     let states: Mutex<HashMap<String, JobState>> = Mutex::new(HashMap::new());
     // Preload persisted states so /api/status is warm before first runs.
     for j in &opts.jobs {
@@ -819,6 +868,7 @@ pub(crate) fn serve(opts: Opts) -> Result<(), String> {
         states,
         running: Mutex::new(HashSet::new()),
         console: opts.console.clone(),
+        shutdown_tx,
         lock,
     });
 
@@ -906,19 +956,31 @@ pub(crate) fn serve(opts: Opts) -> Result<(), String> {
             .fallback(fallback)
             .with_state(app.clone());
 
+        let shutdown_app = app.clone();
         let listener = tokio::net::TcpListener::bind((host.as_str(), port))
             .await
             .map_err(|e| format!("bind {host}:{port}: {e}"))?;
         println!(
-            "mdrv-db daemon: REST + console on http://{host}:{port} (ctrl-c stops; skipped = owner running)"
+            "mdrv-db daemon: REST + console on http://{host}:{port} (SIGINT or SIGTERM stops; skipped = owner running)"
         );
         axum::serve(listener, router)
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
+            .with_graceful_shutdown(async move {
+                stop_signal().await;
+                eprintln!(
+                    "{} stopping: no new jobs; a running job finishes first",
+                    daemon::ts(mdrv_db::now_ms())
+                );
+                // end the event streams: an open console tab must not hold
+                // the server open (the stream never ends on its own)
+                let _ = stop_tx.send(true);
+                let _ = shutdown_app.events.send(STOPPING_EVENT.to_string());
+                let _ = shutdown_app.events.send(STOP_WAKE_EVENT.to_string());
             })
             .await
             .map_err(|e| format!("serve: {e}"))
     })?;
+    // Dropping the runtime here waits for a job that is still running on
+    // the blocking pool; nothing is torn down under it.
     Ok(())
 }
 

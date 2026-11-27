@@ -15,6 +15,7 @@ pub mod fault;
 pub mod port;
 #[cfg(feature = "turso")]
 pub mod port_turso;
+pub mod private;
 mod querygate;
 pub mod verify;
 

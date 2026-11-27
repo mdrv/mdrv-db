@@ -32,6 +32,8 @@ pub fn open_engine_with(
     allow_create: bool,
     cfg: EngineConfig,
 ) -> Result<Engine, String> {
+    // the dir above live/ holds recovery/ (backups): owner-only as well
+    let _ = mdrv_db::private::dir(root);
     let live = live_dir(root);
     let fjall_dir = live.join("fjall");
     if !fjall_dir.is_dir() {
