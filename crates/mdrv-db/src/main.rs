@@ -635,7 +635,10 @@ mod tests {
         assert!(e.blob_path(&hash).is_none());
         assert!(!e.delete_blob(&hash).expect("delete absent blob"));
         let (hash2, _) = e.put_blob(b"committed").expect("put committed");
-        e.blobs.promote(&hash2).expect("promote");
+        assert!(
+            e.blobs.promote(&hash2).expect("promote"),
+            "final copy must exist after promote"
+        );
         assert!(e.blob_path(&hash2).is_some());
         assert!(e.delete_blob(&hash2).expect("delete committed blob"));
         assert!(e.blob_path(&hash2).is_none());

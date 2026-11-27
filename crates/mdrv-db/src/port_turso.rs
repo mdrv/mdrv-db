@@ -424,4 +424,50 @@ mod tests {
         let _ = lsn;
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Regression (audit C1): a journaled BlobPut whose content is gone
+    /// must not brick the open and must not vanish silently: recovery
+    /// records a level-3 `blob.promote.missing` entry instead.
+    #[test]
+    fn missing_blob_on_recovery_is_recorded() {
+        let (dir, mut e) = fresh("lost-blob");
+        let (hash, _) = e.put_blob(b"vanishing").expect("stage blob");
+        e.execute(MutateRequest {
+            actor: "test".into(),
+            ops: vec![Op::BlobPut {
+                hash_hex: hash.clone(),
+            }],
+            idem_key: None,
+            response: None,
+        })
+        .expect("put tx");
+        assert!(e.blobs.final_path(&hash).is_file(), "promoted copy exists");
+        e.close().expect("close");
+        drop(e); // release the fjall lock before reopening
+
+        // the power-loss hole: content gone, journal entry intact
+        std::fs::remove_file(dir.join("blobs").join(&hash[..2]).join(&hash))
+            .expect("remove final copy");
+        let port = TursoPort::open(dir.join("app.db")).expect("reopen port");
+        port.exec("UPDATE _mdrv SET value = '0' WHERE key = 'applied_lsn'")
+            .expect("rewind watermark so recovery replays the entry");
+        drop(port);
+
+        let port = TursoPort::open(dir.join("app.db")).expect("reopen port");
+        let mut e = Engine::open(&dir, "lost-blob", Box::new(port), EngineConfig::default())
+            .expect("a lost blob must not brick the open");
+        let log = e.report_export(0, 100).expect("report");
+        assert!(
+            log.iter()
+                .any(|x| x["event"] == "blob.promote.missing" && x["data"]["hash"] == hash.as_str()),
+            "no blob.promote.missing record: {log:?}"
+        );
+        assert_eq!(
+            crate::verify::run(&e).expect("verify")["ok"],
+            serde_json::json!(false),
+            "verify keeps flagging the missing blob"
+        );
+        e.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

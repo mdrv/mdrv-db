@@ -77,34 +77,69 @@ impl BlobStore {
             fs::create_dir_all(parent)?;
         }
         temp_write_and_sync(&staging_p, bytes)?;
+        // The file's own fsync does not make its directory entry durable
+        // (POSIX needs the parent fsynced too). Without this a power cut
+        // can lose the staged copy while the WAL entry, which stores only
+        // the hash, survives: an acked BlobPut with its content gone.
+        sync_dir(self.staging_dir())?;
         Ok(())
     }
 
-    /// Atomic promote staging → final. Safe to call repeatedly.
-    pub fn promote(&self, hash_hex: &str) -> io::Result<()> {
+    /// Atomic promote staging → final. Safe to call repeatedly. Returns
+    /// false when there is nothing to promote AND no final copy exists:
+    /// the content this hash names is missing from the store.
+    pub fn promote(&self, hash_hex: &str) -> io::Result<bool> {
         let final_p = self.final_path(hash_hex);
         let staging_p = self.staging_path(hash_hex);
         if final_p.is_file() {
             let _ = fs::remove_file(&staging_p); // orphan from a crash mid-promote
-            return Ok(());
+            return Ok(true);
         }
         if let Some(parent) = final_p.parent() {
             fs::create_dir_all(parent)?;
         }
         match fs::rename(&staging_p, &final_p) {
             Ok(()) => match final_p.parent() {
-                Some(p) => sync_dir(p),
-                None => Ok(()),
+                Some(p) => sync_dir(p).map(|_| true),
+                None => Ok(true),
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()), // nothing staged (dedup hit earlier)
+            // No staged copy and no final copy: the bytes are gone (never
+            // the dedup case, which returned above). Callers must record
+            // this loudly instead of treating it as success.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
     }
 
+    /// Remove the committed file and any staged copy. Absent files are not
+    /// an error; every other failure (permissions, I/O) is returned, and
+    /// the final blob's directory is fsynced so the removal is durable.
     pub fn drop_blob(&self, hash_hex: &str) -> io::Result<()> {
-        let _ = fs::remove_file(self.final_path(hash_hex));
-        let _ = fs::remove_file(self.staging_path(hash_hex));
-        Ok(())
+        let final_p = self.final_path(hash_hex);
+        let mut first_err = None;
+        let mut removed_final = false;
+        for p in [&final_p, &self.staging_path(hash_hex)] {
+            match fs::remove_file(p) {
+                Ok(()) => {
+                    if p == &final_p {
+                        removed_final = true;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if removed_final {
+            if let Some(parent) = final_p.parent() {
+                sync_dir(parent)?;
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Begin an incremental upload: chunks stream into a temp file under
@@ -244,4 +279,50 @@ pub fn hex(b: &[u8]) -> String {
         s.push_str(&format!("{byte:02x}"));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(tag: &str) -> (PathBuf, BlobStore) {
+        let root = std::env::temp_dir().join(format!("mdrv-blob-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let s = BlobStore::open(&root).expect("open store");
+        (root, s)
+    }
+
+    /// Audit C1: promote() must distinguish "already final" from "content
+    /// missing"; the old NotFound-swallow reported success for both.
+    #[test]
+    fn promote_reports_missing_content() {
+        let (root, s) = store("promote");
+        let h = BlobStore::hash(b"payload");
+        assert!(
+            !s.promote(&h).expect("no copy anywhere"),
+            "must report missing"
+        );
+        s.stage(&h, b"payload").expect("stage");
+        assert!(s.staging_path(&h).is_file());
+        assert!(s.promote(&h).expect("promote"), "staged copy promoted");
+        assert!(s.final_path(&h).is_file());
+        assert!(
+            s.promote(&h).expect("idempotent"),
+            "final copy counts as present"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Audit L3: drop_blob surfaces real errors, tolerates absent files.
+    #[test]
+    fn drop_blob_tolerates_absent_and_syncs_dir() {
+        let (root, s) = store("drop");
+        let h = BlobStore::hash(b"gone");
+        s.drop_blob(&h).expect("absent files are not an error");
+        s.stage(&h, b"gone").expect("stage");
+        s.promote(&h).expect("promote");
+        s.drop_blob(&h).expect("drop");
+        assert!(!s.final_path(&h).is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

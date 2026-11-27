@@ -284,10 +284,15 @@ impl Engine {
         // 3. apply (single port transaction; watermark bumps inside it)
         match self.apply(&entry) {
             Ok(rows) => {
-                // 4. promote blobs (post-commit; missing files fail verify)
+                // 4. promote blobs (post-commit). A missing copy means the
+                // content vanished between the stage check and here (only
+                // a concurrent sidecar delete can do that in this boot):
+                // the tx is already committed, so record it, do not fail.
                 for op in &entry.ops {
                     if let Op::BlobPut { hash_hex } = op {
-                        self.blobs.promote(hash_hex)?;
+                        if !self.blobs.promote(hash_hex)? {
+                            self.record_missing_blob(lsn, hash_hex, "execute");
+                        }
                     }
                 }
                 crate::fault::abort_if(crate::fault::Point::AfterApply);
@@ -310,7 +315,18 @@ impl Engine {
                 // must never destroy content an idempotent retry needs.
                 for op in &entry.ops {
                     if let Op::BlobDrop { hash_hex } = op {
-                        let _ = self.blobs.drop_blob(hash_hex);
+                        if let Err(e) = self.blobs.drop_blob(hash_hex) {
+                            // committed: the tx cannot roll back, and an
+                            // error here would read as "the drop failed".
+                            // The leftover file is an orphan; record why.
+                            let _ = self.report(
+                                2,
+                                "blob.drop.failed",
+                                Some(
+                                    json!({ "lsn": lsn, "hash": hash_hex, "error": e.to_string() }),
+                                ),
+                            );
+                        }
                     }
                 }
                 // 6. opportunistic idempotency-cache expiry (bounded, sampled)
@@ -368,6 +384,20 @@ impl Engine {
         });
         let n = self.port.exec_tx(&stmts).map_err(MdrvDbError::Port)?;
         Ok(n)
+    }
+
+    /// A journaled BlobPut whose content is nowhere on disk (neither a
+    /// staged nor a final copy). The transaction is already committed, so
+    /// the bytes cannot be recovered; the honest move is a loud, durable
+    /// record (verify keeps flagging the missing blob while the WAL entry
+    /// lives). Never fails the caller: that would brick the open for a
+    /// loss that already happened.
+    fn record_missing_blob(&self, lsn: u64, hash_hex: &str, stage: &str) {
+        let _ = self.report(
+            3,
+            "blob.promote.missing",
+            Some(json!({ "lsn": lsn, "hash": hash_hex, "stage": stage })),
+        );
     }
 
     /// Stage bytes for a future execute() carrying Op::BlobPut{hash}.
@@ -568,7 +598,9 @@ impl Engine {
             b.commit()?;
             for op in &entry.ops {
                 if let Op::BlobPut { hash_hex } = op {
-                    self.blobs.promote(hash_hex)?;
+                    if !self.blobs.promote(hash_hex)? {
+                        self.record_missing_blob(entry.lsn, hash_hex, "recovery.finish");
+                    }
                 }
             }
             completed += 1;
@@ -703,7 +735,9 @@ impl Engine {
         for entry in group {
             for op in &entry.ops {
                 if let Op::BlobPut { hash_hex } = op {
-                    self.blobs.promote(hash_hex)?;
+                    if !self.blobs.promote(hash_hex)? {
+                        self.record_missing_blob(entry.lsn, hash_hex, "recovery.replay");
+                    }
                 }
             }
         }
