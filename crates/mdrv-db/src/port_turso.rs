@@ -1,6 +1,7 @@
 //! Synchronous Turso data port (optional `turso` feature).
 //!
-//! Ported from the v1 napi crate (same logic, no napi). Gated behind the
+//! Ported from the crate that held the napi binding before the engine
+//! was split out (same logic, no napi). Gated behind the
 //! optional `turso` feature so embedders that bring their own
 //! [`DataPort`] never compile a SQL engine. Holding the port takes the
 //! turso file lock — the owning app must not have the DB open elsewhere.
@@ -745,6 +746,16 @@ mod tests {
         let (dir, mut e) = fresh("idem-same-ms");
         let mut hit = false;
         for _ in 0..200 {
+            // `plant` writes behind the engine's back: drop the index entries
+            // earlier tries left, so the hit iteration starts with exactly one.
+            let left: Vec<Vec<u8>> = e
+                .idem_exp
+                .range::<Vec<u8>, _>(..)
+                .map(|item| item.into_inner().expect("index item").0.to_vec())
+                .collect();
+            for key in left {
+                e.idem_exp.remove(key).expect("remove index entry");
+            }
             let ts = plant(&e, b"same", 3, 0, true);
             let out = e.execute(idem_exec("same", "ok", 1)).expect("retry");
             if crate::engine::idem_rec_ts(&idem_record(&e, b"same")) == Some(ts) {
