@@ -91,7 +91,8 @@ async fn stop_signal() {
 
 /// Slugs whose cron job should run now: cron'd, not already in flight, and
 /// either never run under this daemon (first-run bootstrap — a missing
-/// state must not silence a job forever) or past its next_run_ms.
+/// state must not silence a job forever) or past its next_run_ms. A job
+/// whose schedule ran out has no next run and is never due again.
 fn due_jobs(
     jobs: &[Job],
     states: &HashMap<String, JobState>,
@@ -102,7 +103,7 @@ fn due_jobs(
         .filter(|j| j.cron.is_some())
         .filter(|j| !running.contains(&j.slug))
         .filter(|j| match states.get(&j.slug) {
-            Some(s) => now >= s.next_run_ms,
+            Some(s) => s.next_run_ms.is_some_and(|next| now >= next),
             None => true,
         })
         .cloned()
@@ -294,7 +295,7 @@ fn entry_json(j: &Job, states: &Mutex<HashMap<String, JobState>>) -> serde_json:
             Some(s.last_run_ms),
             s.last_result,
             s.detail,
-            Some(s.next_run_ms),
+            s.next_run_ms,
             s.last_backup,
             s.applied_lsn,
         ),
@@ -1059,7 +1060,7 @@ mod tests {
                 last_run_ms: 0,
                 last_result: "ok".into(),
                 detail: String::new(),
-                next_run_ms: 5,
+                next_run_ms: Some(5),
                 last_backup: None,
                 applied_lsn: None,
             },
@@ -1071,8 +1072,15 @@ mod tests {
         );
         // future next_run_ms -> not due
         let mut states2 = states.clone();
-        states2.get_mut("a").unwrap().next_run_ms = 100;
+        states2.get_mut("a").unwrap().next_run_ms = Some(100);
         let due = due_jobs(&jobs, &states2, &HashSet::new(), 10);
+        assert_eq!(
+            due.iter().map(|j| j.slug.as_str()).collect::<Vec<_>>(),
+            ["c"]
+        );
+        // a schedule that ran out: no next run, never due again
+        states2.get_mut("a").unwrap().next_run_ms = None;
+        let due = due_jobs(&jobs, &states2, &HashSet::new(), i64::MAX);
         assert_eq!(
             due.iter().map(|j| j.slug.as_str()).collect::<Vec<_>>(),
             ["c"]

@@ -212,6 +212,18 @@ OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon run --once 2>&1); check "bad cron rejecte
 expect_contains "bad cron message" "$OUT" "bad cron"
 OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon status 2>&1); check "status rejects bad cron" 1 $?
 OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon run ghost --once 2>&1); check "unknown slug rejected" 1 $?
+# a schedule with no occurrence left is a config error as well: up to 0.6.4
+# the daemon took it and fell back to one run a day
+cat > "$DCFG" << EOF
+[db.never]
+data_dir = "$T/nodir"
+
+[db.never.backup]
+cron = "0 0 31 2 *"
+EOF
+OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon run --once 2>&1); check "never-firing cron rejected" 1 $?
+expect_fixed "never-firing message names slug and rule" "$OUT" "[never] cron '0 0 31 2 *' never fires"
+OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon status 2>&1); check "status rejects never-firing cron" 1 $?
 
 # daemon install only prints the systemctl steps; the unit it writes stops gently
 OUT=$(XDG_CONFIG_HOME="$T/xdgi" $BIN daemon install 2>&1); check "daemon install" 0 $?
@@ -292,6 +304,25 @@ cron = "daily"
 EOF
 OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon status 2>&1); check "cron alias 'daily' accepted" 0 $?
 expect_contains "alias row rendered" "$OUT" "alias"
+# `hourly` means every hour (it ran at 00:00 daily up to 0.6.4): the next
+# run the daemon stores is less than an hour after the one just made
+cat > "$DCFG" << EOF
+[db.hourly]
+data_dir = "$T/hdb"
+
+[db.hourly.backup]
+cron = "hourly"
+EOF
+MDRV_DB_CONFIG=$DCFG $BIN init "$T/hdb" >/dev/null 2>&1
+OUT=$(MDRV_DB_CONFIG=$DCFG $BIN daemon run hourly --once 2>&1); check "cron alias 'hourly' accepted" 0 $?
+J=$(MDRV_DB_CONFIG=$DCFG $BIN daemon status --json 2>&1)
+LAST=$(echo "$J" | grep -o '"last_run_ms": [0-9]*' | grep -o '[0-9]*$')
+NEXT=$(echo "$J" | grep -o '"next_run_ms": [0-9]*' | grep -o '[0-9]*$')
+if [ -n "$LAST" ] && [ -n "$NEXT" ] && [ "$NEXT" -gt "$LAST" ] && [ $((NEXT - LAST)) -le 3600000 ]; then
+    ok "alias 'hourly' is due within the hour"
+else
+    bad "hourly next run: last=$LAST next=$NEXT"
+fi
 
 # --- 9. streaming blob put: 120 MiB random file, hash must match sha256sum
 HEAD=$(dirname "$DB")

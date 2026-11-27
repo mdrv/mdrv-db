@@ -193,6 +193,17 @@ then the rest alphabetically. The console's move buttons (or PATCH
 `/api/fleet/order` with `{slug, direction}`) rewrite ranks densely via
 `toml_edit`; slugs without an `order` key stay unranked at the bottom.
 
+A `cron` value is the daemon's local time: five fields (minute, hour, day of month,
+month, weekday), six with seconds first, or seven with a year last; or one of the
+aliases `hourly`, `daily` (03:00), `weekly` (Sunday 03:00) and `monthly` (1st, 03:00).
+Weekdays count `0` = Sunday to `6` = Saturday. When both the day of month and the
+weekday are restricted, a day matching either fires (`+mon` asks for both on one day).
+Across a daylight-saving change a job with one time of day runs at the first valid
+second after a spring-forward gap, and once when its time occurs twice in a fall-back
+hour. An expression the daemon cannot parse, or that has no occurrence left
+(`0 0 31 2 *`), is a config error: the daemon names the slug and exits instead of
+starting.
+
 ## Guarantees (as shipped)
 
 | Area | Guaranteed | Not guaranteed |
@@ -205,6 +216,7 @@ then the rest alphabetically. The console's move buttons (or PATCH
 | Backup | A consistent copy: port snapshot, journal copied key by key, every blob as an independent file, a manifest of blake3 digests. Published whole by a rename after the manifest is fsynced. | Not incremental: every blob is copied every time. To another filesystem the blob copy runs under the write lock (writes wait). Not encrypted; the manifest proves integrity, not authenticity. |
 | Concurrency | One owner per data dir (file lock). In the npm addon reads do not queue behind a backup or a verify. | No multi-process or multi-writer access. |
 | Report | Every open, backup, skip and loss leaves an entry (`mdrv-db dump report`). | The report keyspace is capped (64 MB, 30 days): old entries go. `reportExport` returns the oldest `limit` entries. |
+| Schedule | Each job runs at its next occurrence in local time, never before it. A job with one time of day runs once across a fall-back hour. | A run starts at the first poll after its time, not on the second. A job skipped because the owner app is running waits for its next occurrence; nothing retries it in between. |
 
 ## Known limitations
 

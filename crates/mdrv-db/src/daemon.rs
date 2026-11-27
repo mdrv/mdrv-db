@@ -15,7 +15,9 @@
 
 use crate::engine_open::open_engine;
 use crate::server;
-use chrono::Local;
+use croner::errors::CronError;
+use croner::Cron;
+use jiff::ZonedDateTime;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -40,7 +42,9 @@ pub(crate) struct State {
     pub(crate) last_run_ms: i64,
     pub(crate) last_result: String,
     pub(crate) detail: String,
-    pub(crate) next_run_ms: i64,
+    /// `None` once the schedule has no occurrence left: the job then never
+    /// comes due again.
+    pub(crate) next_run_ms: Option<i64>,
     pub(crate) last_backup: Option<String>,
     pub(crate) applied_lsn: Option<i64>,
 }
@@ -125,28 +129,66 @@ fn jobs(cfg: &toml::Value) -> Vec<Job> {
     out
 }
 
-/// Accepts the common aliases (hourly/daily/weekly/monthly), standard
-/// 5-field cron (minutes first), or the crate's 6/7-field form.
-fn parse_sched(expr: &str) -> Result<cron::Schedule, String> {
+/// One job's schedule: a cron expression, or one of the common aliases
+/// (hourly, daily at 03:00, weekly on Sunday at 03:00, monthly on the 1st
+/// at 03:00).
+///
+/// An expression has the usual five fields (minute, hour, day of month,
+/// month, weekday), or six with seconds first, or seven with a year last.
+/// It follows cron itself:
+///
+/// - weekdays count `0` = Sunday to `6` = Saturday; `7` is Sunday too and
+///   `1` is Monday;
+/// - when both the day of month and the weekday are restricted, a day
+///   matching either fires (`0 0 1 * mon` is the first of the month and
+///   every Monday; `+mon` asks for both on one day);
+/// - `@hourly`, `@daily`, `@weekly`, `@monthly` and `@yearly` are nicknames.
+///
+/// Times are the daemon's local time. Across a daylight-saving change a job
+/// with a single time of day (such as `0 30 2 * * *`) runs at the first
+/// valid second after a spring-forward gap, and once, at its first pass,
+/// when its time occurs twice in autumn. A job with a step, range or list
+/// in its seconds, minutes or hours skips the times that do not exist and
+/// runs at every time that occurs twice.
+fn parse_sched(expr: &str) -> Result<Cron, String> {
     let lower = expr.trim().to_ascii_lowercase();
     let norm = match lower.as_str() {
-        "hourly" => "0 0 * * * *".to_string(),
-        "daily" => "0 0 3 * * *".to_string(),
-        "weekly" => "0 0 3 * * sun".to_string(),
-        "monthly" => "0 0 3 1 * *".to_string(),
-        e if e.split_whitespace().count() == 5 => format!("0 {e}"),
-        e => e.to_string(),
+        "hourly" => "0 * * * *",
+        "daily" => "0 3 * * *",
+        "weekly" => "0 3 * * sun",
+        "monthly" => "0 3 1 * *",
+        e => e,
     };
     norm.parse().map_err(|e| format!("bad cron '{expr}': {e}"))
 }
 
-fn next_after(expr: &str, from: chrono::DateTime<Local>) -> Result<i64, String> {
+/// The first match strictly after `from`, in the time zone of `from`.
+fn next_zoned(expr: &str, from: &ZonedDateTime) -> Result<ZonedDateTime, String> {
     let sched = parse_sched(expr)?;
     sched
-        .after(&from)
-        .next()
-        .map(|dt| dt.timestamp_millis())
-        .ok_or_else(|| format!("cron '{expr}' never fires"))
+        .find_next_occurrence(from, false)
+        .map_err(|e| match e {
+            CronError::TimeSearchLimitExceeded => format!("cron '{expr}' never fires"),
+            e => format!("cron '{expr}': {e}"),
+        })
+}
+
+/// The first match strictly after `from`, as Unix milliseconds.
+fn next_after(expr: &str, from: &ZonedDateTime) -> Result<i64, String> {
+    next_zoned(expr, from).map(|z| z.timestamp().as_millisecond())
+}
+
+///
+/// What a run stores as the next due time, and the note to add to the run's
+/// detail when the schedule has run out: its last occurrence is in the past
+/// (a year was given and has passed), so the job never comes due again.
+/// Startup rejects an expression that cannot fire at all.
+fn after_run(cron: Option<&str>, now: &ZonedDateTime) -> (Option<i64>, Option<&'static str>) {
+    match cron.map(|c| next_after(c, now)) {
+        Some(Ok(ms)) => (Some(ms), None),
+        Some(Err(_)) => (None, Some("schedule has no further occurrence")),
+        None => (None, None),
+    }
 }
 
 pub(crate) fn ts(ms: i64) -> String {
@@ -427,17 +469,16 @@ pub(crate) fn execute(j: &Job) -> State {
             }
         }
     }
-    let next = j
-        .cron
-        .as_deref()
-        .and_then(|c| next_after(c, Local::now()).ok())
-        .unwrap_or(started + 86_400_000);
+    let (next_run_ms, schedule_note) = after_run(j.cron.as_deref(), &ZonedDateTime::now());
+    if let Some(note) = schedule_note {
+        detail = format!("{detail}; {note}");
+    }
     let st = State {
         slug: j.slug.clone(),
         last_run_ms: started,
         last_result: result,
         detail,
-        next_run_ms: next,
+        next_run_ms,
         last_backup: backup,
         applied_lsn: lsn,
     };
@@ -448,7 +489,9 @@ pub(crate) fn execute(j: &Job) -> State {
 fn validate(js: &[Job]) -> Result<(), String> {
     for j in js {
         if let Some(c) = &j.cron {
-            parse_sched(c).map_err(|e| format!("[{}] {e}", j.slug))?;
+            // Parsed, and asked for a next run: a schedule that can never
+            // fire is a config error, not a job that sleeps forever.
+            next_zoned(c, &ZonedDateTime::now()).map_err(|e| format!("[{}] {e}", j.slug))?;
         }
     }
     Ok(())
@@ -589,7 +632,7 @@ pub fn status(slug: Option<&str>, json: bool) -> ExitCode {
                         .map(|s| s.last_result.clone())
                         .unwrap_or_else(|| "never".into()),
                     "detail": st.as_ref().map(|s| s.detail.clone()).unwrap_or_default(),
-                    "next_run_ms": st.as_ref().map(|s| s.next_run_ms),
+                    "next_run_ms": st.as_ref().and_then(|s| s.next_run_ms),
                     "applied_lsn": st.as_ref().and_then(|s| s.applied_lsn),
                     "last_backup": st.as_ref().and_then(|s| s.last_backup.clone()),
                 })
@@ -619,7 +662,12 @@ pub fn status(slug: Option<&str>, json: bool) -> ExitCode {
                 if let Some(l) = s.applied_lsn {
                     d = format!("{d} lsn={l}");
                 }
-                (s.last_result, ts(s.last_run_ms), ts(s.next_run_ms), d)
+                (
+                    s.last_result,
+                    ts(s.last_run_ms),
+                    s.next_run_ms.map_or_else(|| "never".into(), ts),
+                    d,
+                )
             }
             None => ("never".into(), "-".into(), "-".into(), String::new()),
         };
@@ -714,5 +762,170 @@ mod tests {
         }
         // the daemon handles SIGTERM itself: the default stop signal is right
         assert!(!u.contains("KillSignal="));
+    }
+
+    fn job(slug: &str, cron: Option<&str>) -> Job {
+        Job {
+            slug: slug.into(),
+            data_dir: PathBuf::from(slug),
+            name: None,
+            cron: cron.map(String::from),
+            retention_days: None,
+            keep: None,
+            min_free: None,
+            title: None,
+            description: None,
+            labels: None,
+            order: None,
+        }
+    }
+
+    /// A wall-clock time in a zone with daylight-saving changes, so the
+    /// schedule tests give the same answer on every machine.
+    fn at(iso_utc: &str) -> ZonedDateTime {
+        iso_utc
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(jiff::tz::TimeZone::get("Europe/Berlin").unwrap())
+    }
+
+    /// The first run after `from`, as local wall-clock time with its offset.
+    fn next(expr: &str, from: &ZonedDateTime) -> String {
+        next_zoned(expr, from)
+            .map(|z| z.strftime("%Y-%m-%d %H:%M:%S %z").to_string())
+            .unwrap_or_else(|e| format!("ERR {e}"))
+    }
+
+    #[test]
+    fn schedule_aliases_and_field_counts() {
+        // a Friday, 01:00 CET
+        let fri = at("2026-11-27T00:00:00Z");
+        for (expr, want) in [
+            ("hourly", "2026-11-27 02:00:00 +0100"),
+            ("daily", "2026-11-27 03:00:00 +0100"),
+            ("weekly", "2026-11-29 03:00:00 +0100"),
+            ("monthly", "2026-12-01 03:00:00 +0100"),
+            (" DAILY ", "2026-11-27 03:00:00 +0100"),
+            ("@daily", "2026-11-28 00:00:00 +0100"),
+            // five fields start at the minute, six at the second,
+            // seven end in a year
+            ("30 2 * * *", "2026-11-27 02:30:00 +0100"),
+            ("0 30 2 * * *", "2026-11-27 02:30:00 +0100"),
+            ("0 30 2 * * * 2026", "2026-11-27 02:30:00 +0100"),
+        ] {
+            assert_eq!(next(expr, &fri), want, "{expr}");
+        }
+        // a year that has passed leaves nothing to run
+        assert_eq!(
+            next("0 30 2 * * * 2025", &fri),
+            "ERR cron '0 30 2 * * * 2025' never fires"
+        );
+    }
+
+    #[test]
+    fn schedule_weekdays_count_from_sunday() {
+        let fri = at("2026-11-27T00:00:00Z");
+        for (expr, want) in [
+            ("0 3 * * 6", "2026-11-28 03:00:00 +0100"), // Saturday
+            ("0 3 * * 0", "2026-11-29 03:00:00 +0100"), // Sunday
+            ("0 3 * * 7", "2026-11-29 03:00:00 +0100"), // Sunday too
+            ("0 3 * * 1", "2026-11-30 03:00:00 +0100"), // Monday
+            ("0 3 * * mon", "2026-11-30 03:00:00 +0100"),
+        ] {
+            assert_eq!(next(expr, &fri), want, "{expr}");
+        }
+    }
+
+    #[test]
+    fn schedule_day_of_month_and_weekday() {
+        // a Sunday
+        let sun = at("2026-11-01T00:00:00Z");
+        // a day matching either one fires ...
+        assert_eq!(next("0 3 1 * mon", &sun), "2026-11-01 03:00:00 +0100");
+        // ... unless `+` asks for both on one day (Feb 1st 2027 is a Monday)
+        assert_eq!(next("0 3 1 * +mon", &sun), "2027-02-01 03:00:00 +0100");
+    }
+
+    #[test]
+    fn schedule_across_daylight_saving_changes() {
+        // spring forward in Europe/Berlin: 02:00 becomes 03:00 on 2027-03-28
+        let before_gap = at("2027-03-28T00:00:00Z");
+        // a job with one time of day runs at the first valid second after it
+        assert_eq!(
+            next("0 30 2 * * *", &before_gap),
+            "2027-03-28 03:00:00 +0200"
+        );
+        // on a day that does not match the day after the gap it is skipped
+        assert_eq!(
+            next("0 30 2 27 * *", &before_gap),
+            "2027-04-27 02:30:00 +0200"
+        );
+        // fall back: 03:00 becomes 02:00 on 2027-10-31
+        let first_pass = at("2027-10-31T00:00:00Z");
+        assert_eq!(
+            next("0 30 2 * * *", &first_pass),
+            "2027-10-31 02:30:00 +0200"
+        );
+        // its time occurs twice and it runs once: next is the next day
+        let just_ran = at("2027-10-31T00:30:05Z");
+        assert_eq!(next("0 30 2 * * *", &just_ran), "2027-11-01 02:30:00 +0100");
+        // a job with a step runs at every time that occurs twice
+        assert_eq!(next("*/30 * * * *", &just_ran), "2027-10-31 02:00:00 +0100");
+    }
+
+    #[test]
+    fn schedule_errors_name_the_expression() {
+        let fri = at("2026-11-27T00:00:00Z");
+        for (expr, want) in [
+            ("not a cron", "bad cron 'not a cron': "),
+            ("", "bad cron '': "),
+            ("0 3 * * 8", "bad cron '0 3 * * 8': "),
+        ] {
+            assert!(
+                next_zoned(expr, &fri).unwrap_err().starts_with(want),
+                "{expr:?}"
+            );
+        }
+        // February 31st never exists
+        assert_eq!(
+            next("0 0 31 2 *", &fri),
+            "ERR cron '0 0 31 2 *' never fires"
+        );
+        // so the daemon refuses it at startup, naming the slug
+        let js = [job("a", Some("0 0 31 2 *")), job("b", None)];
+        assert_eq!(
+            validate(&js).unwrap_err(),
+            "[a] cron '0 0 31 2 *' never fires"
+        );
+        assert!(validate(&[job("a", Some("daily")), job("b", None)]).is_ok());
+    }
+
+    #[test]
+    fn a_schedule_that_ran_out_does_not_become_daily() {
+        let fri = at("2026-11-27T00:00:00Z");
+        let daily = at("2026-11-27T02:00:00Z").timestamp().as_millisecond();
+        assert_eq!(after_run(Some("daily"), &fri), (Some(daily), None));
+        assert_eq!(after_run(None, &fri), (None, None));
+        let (next_run_ms, note) = after_run(Some("0 30 2 * * * 2025"), &fri);
+        assert_eq!(next_run_ms, None);
+        assert_eq!(note, Some("schedule has no further occurrence"));
+        // the state file keeps "never" apart from a time
+        let state = |next_run_ms: &str| {
+            format!(
+                r#"{{"slug":"a","last_run_ms":1,"last_result":"ok","detail":"","next_run_ms":{next_run_ms}}}"#
+            )
+        };
+        let st: State = serde_json::from_str(&state("null")).unwrap();
+        assert_eq!(st.next_run_ms, None);
+        let st: State = serde_json::from_str(&state("5")).unwrap();
+        assert_eq!(st.next_run_ms, Some(5));
+        assert_eq!(
+            serde_json::to_value(State {
+                next_run_ms: None,
+                ..st.clone()
+            })
+            .unwrap()["next_run_ms"],
+            serde_json::Value::Null
+        );
     }
 }

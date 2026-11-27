@@ -43,7 +43,6 @@ clap = { workspace = true }
 clap_complete = { workspace = true }
 carapace_spec_clap = { workspace = true }
 toml = { workspace = true }
-cron = { workspace = true }
-chrono = { workspace = true }
+croner = { workspace = true }
 toml_edit = { workspace = true }
 jiff = { workspace = true }
