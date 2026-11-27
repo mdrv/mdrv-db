@@ -15,8 +15,9 @@ use clap::{CommandFactory, Parser, Subcommand, ValueHint};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-/// Engine name: explicit flag, else fleet-config lookup by data_dir,
-/// else the engine's own meta.db_name, else the directory's file name.
+/// Engine name: explicit flag, else the envelope's own meta.db_name
+/// (authoritative; the name-guard compares against it), else a
+/// fleet-config lookup by data_dir, else the directory's file name.
 fn resolve_name(data_dir: &std::path::Path, name: &Option<String>) -> String {
     if let Some(n) = name {
         return n.clone();
@@ -173,6 +174,7 @@ enum Cmd {
     Verify {
         #[arg(value_hint = ValueHint::DirPath)]
         data_dir: PathBuf,
+        /// Engine name override (default: resolve_name order)
         #[arg(long)]
         name: Option<String>,
     },
@@ -183,6 +185,7 @@ enum Cmd {
         /// Destination (default: <data-dir>/recovery/<ts>-offline)
         #[arg(long, value_hint = ValueHint::DirPath)]
         dest: Option<PathBuf>,
+        /// Engine name override (default: resolve_name order)
         #[arg(long)]
         name: Option<String>,
     },
@@ -194,6 +197,7 @@ enum Cmd {
         /// Database directory to restore into
         #[arg(value_hint = ValueHint::DirPath)]
         data_dir: PathBuf,
+        /// Engine name override (default: resolve_name order)
         #[arg(long)]
         name: Option<String>,
     },
@@ -211,8 +215,10 @@ enum Cmd {
     Checkpoint {
         #[arg(value_hint = ValueHint::DirPath)]
         data_dir: PathBuf,
+        /// Also run a major journal compaction
         #[arg(long)]
         compact: bool,
+        /// Engine name override (default: resolve_name order)
         #[arg(long)]
         name: Option<String>,
     },
@@ -220,6 +226,7 @@ enum Cmd {
     Prune {
         #[arg(value_hint = ValueHint::DirPath)]
         data_dir: PathBuf,
+        /// Engine name override (default: resolve_name order)
         #[arg(long)]
         name: Option<String>,
     },
@@ -228,10 +235,11 @@ enum Cmd {
         #[command(subcommand)]
         sub: DaemonCmd,
     },
-    /// Host the admin REST API + website — later phase (see `daemon` for scheduled backups)
+    /// Stub (exits 1): the admin REST API + console are hosted by `daemon run`
     Serve,
     /// Inspect the fleet config ($MDRV_DB_CONFIG or ~/.config/mdrv-db/config.toml)
     Config {
+        /// Config file to inspect instead of the default location
         #[arg(long, value_hint = ValueHint::FilePath)]
         file: Option<PathBuf>,
         /// Validate entries (exit 1 on problems)
@@ -294,6 +302,7 @@ enum DaemonCmd {
         #[arg(long, value_hint = ValueHint::DirPath)]
         console: Option<PathBuf>,
     },
+    /// Per-slug scheduler state: last/next run, result, backups, lsn
     Status {
         /// Only this fleet slug
         slug: Option<String>,
@@ -327,6 +336,7 @@ enum BlobOp {
         /// File to ingest (streamed in chunks, never fully buffered)
         #[arg(long, value_hint = ValueHint::FilePath)]
         file: PathBuf,
+        /// Engine name override (default: resolve_name order)
         #[arg(long)]
         name: Option<String>,
     },
@@ -335,6 +345,7 @@ enum BlobOp {
         #[arg(value_hint = ValueHint::DirPath)]
         data_dir: PathBuf,
         hash: String,
+        /// Engine name override (default: resolve_name order)
         #[arg(long)]
         name: Option<String>,
     },
@@ -343,6 +354,7 @@ enum BlobOp {
         #[arg(value_hint = ValueHint::DirPath)]
         data_dir: PathBuf,
         hash: String,
+        /// Engine name override (default: resolve_name order)
         #[arg(long)]
         name: Option<String>,
     },
@@ -364,10 +376,8 @@ fn completion_install() -> Result<std::path::PathBuf, String> {
 }
 
 fn not_yet(what: &str) -> ExitCode {
-    eprintln!("{what} is planned for a later v2 phase.");
-    eprintln!(
-        "Meanwhile, v1 tooling (maintenance daemon, admin RPC) lives in the private v1 archive."
-    );
+    eprintln!("{what} is not implemented.");
+    eprintln!("The admin REST API + console are hosted by `mdrv-db daemon run`.");
     ExitCode::from(1)
 }
 

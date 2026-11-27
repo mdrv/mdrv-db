@@ -1,8 +1,8 @@
 /**
- * @mdrv/db-config — typed config + hooks layer.
- * Static fleet config lives in ~/.config/mdrv-db/config.toml (read by
- * @mdrv/db-maintenance); dynamic hooks live in hooks/<slug>.ts and run inside
- * each Bun app. The daemon never executes scripts.
+ * @mdrv/db-config — typed fleet config (loadConfig over smol-toml).
+ * The static config lives in ~/.config/mdrv-db/config.toml; only the
+ * mdrv-db CLI and daemon read it (apps never do). MdrvDbHooks types the
+ * optional per-app event hooks; the daemon never executes scripts.
  */
 import { parse } from 'smol-toml'
 
@@ -10,7 +10,13 @@ export type Durability = 'per-write' | 'group-commit-10ms'
 
 export interface BackupPolicy {
 	cron: string
-	retention_days: number
+	/** Age-based prune. Union with `keep`: either rule retires, newest always kept */
+	retention_days?: number
+	/** Count-based cap (newest backup always exempt) */
+	keep?: number
+	/** Disk-guard floor on the backup volume, e.g. "10G" (default "1G", "0" = off) */
+	min_free?: string
+	/** Legacy; not read by the daemon */
 	mode?: 'online-or-offline' | 'online' | 'offline'
 }
 
@@ -21,7 +27,7 @@ export interface CircleConfig {
 }
 
 export interface RpcConfig {
-	/** Owner app's maintenance endpoint, e.g. http://127.0.0.1:3111/mdrv/rpc */
+	/** Owner app's admin RPC endpoint, e.g. http://127.0.0.1:8100/mdrv/rpc */
 	url: string
 	/** Env var holding the shared token (read by both owner and daemon) */
 	token_env: string
@@ -34,9 +40,18 @@ export interface DbConfig {
 	data_dir?: string
 	/** Maintenance RPC on the owner app; absent = offline-only */
 	rpc?: RpcConfig
+	/** Console display label (PATCH /api/slugs/{slug}/meta or config --set) */
+	title?: string
+	/** Console, free-form */
+	description?: string
+	/** Console filter chips */
+	labels?: string[]
+	/** Console display rank, ascending (PATCH /api/fleet/order rewrites densely) */
+	order?: number
 	durability?: Durability
 	backup?: BackupPolicy
 	verify?: 'weekly' | 'daily' | 'off'
+	/** Legacy app-domain table; not read by the CLI or daemon (convention only) */
 	mid?: {
 		admins?: string[]
 		session?: { access_ttl_min?: number; refresh_ttl_days?: number; max_per_user?: number }

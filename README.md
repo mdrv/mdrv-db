@@ -23,9 +23,9 @@ Current release: **v0.6.4**. The data port targets turso 0.8 (feature-gated).
 | Piece                                                                      | State                                                                                                       |
 | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | Engine crate `mdrv_db` (WAL/recovery/blobs/backup/verify/report/rebuild)   | ✅ crash-matrix-proven (`mdrv-db selftest`, 8 fault-injected scenarios)                                     |
-| CLI `mdrv-db` (clap + carapace completion)                                 | ✅ `init` `info` `dump` `config` `verify` `backup` `restore` `rebuild` `checkpoint` `prune` `blob` `daemon` |
+| CLI `mdrv-db` (clap + carapace completion)                                 | ✅ `init` `info` `dump` `config` `verify` `backup` `restore` `rebuild` `checkpoint` `prune` `blob` `daemon` `selftest` `completion` |
 | Fleet config (`~/.config/mdrv-db/config.toml`)                             | ✅ read/check/set via CLI                                                                                   |
-| `@mdrv/db` npm binding (napi; streaming blobs, deleteBlob)                 | ✅ published: linux x64/arm64 (gnu+musl), darwin x64/arm64, win32-x64                                      |
+| `@mdrv/db` npm binding (napi; streaming blobs, deleteBlob)                 | ✅ published: linux x64/arm64 (gnu), darwin x64/arm64, win32-x64; musl ships as static CLI tarballs only     |
 | `@mdrv/db-config` + `@mdrv/db-events` (outbox + `/events` + consumer)      | ✅ published                                                                                                |
 | `daemon run` / `status` / `install` (scheduler: backup, verify, retention) | ✅ shipped                                                                                                  |
 | Admin REST + SSE + embedded console (`packages/console`)                   | ✅ shipped (read-mostly + backup-now/prune; restore stays CLI)                                              |
@@ -90,23 +90,26 @@ mdrv-db completion install
 
 ```bash
 mdrv-db init ~/.local/share/mdrv-db/app.example.id            # create live/ + recovery/
-mdrv-db info ~/.local/share/mdrv-db/main.example.id                   # keyspace sizes, applied_lsn, blobs
-mdrv-db dump wal ~/.local/share/mdrv-db/main.example.id \
+mdrv-db info ~/.local/share/mdrv-db/app.example.id                   # keyspace sizes, applied_lsn, blobs
+mdrv-db dump wal ~/.local/share/mdrv-db/app.example.id \
     --since '2026-09-10 04:50' --filter 'register' --status committed --reverse
-mdrv-db dump report ~/.local/share/mdrv-db/main.example.id --level 3 --limit 50
+mdrv-db dump report ~/.local/share/mdrv-db/app.example.id --level 3 --limit 50
 mdrv-db config --check                           # fleet sanity (missing live/fjall etc.)
-mdrv-db config --set 'db.main.durability="per-write"'
-mdrv-db verify ~/.local/share/mdrv-db/main.example.id                 # WAL hashes, blob re-hash, PRAGMA integrity
-mdrv-db backup ~/.local/share/mdrv-db/main.example.id                 # → recovery/<ts>-offline + manifest (blake3)
-mdrv-db restore ~/.local/share/mdrv-db/main.example.id/recovery/<ts>-offline ~/.local/share/mdrv-db/main.example.id
-mdrv-db rebuild ~/.local/share/mdrv-db/main.example.id                # swap a corrupt app.db for the newest backup, keep the journal
-mdrv-db checkpoint ~/.local/share/mdrv-db/main.example.id --compact   # prune WAL ≤ applied_lsn (+ major compact)
-mdrv-db blob put ~/.local/share/mdrv-db/main.example.id big.bin       # streaming CAS upload (dedup by sha256)
+mdrv-db config --set 'db.app.durability="per-write"'
+mdrv-db verify ~/.local/share/mdrv-db/app.example.id                 # WAL hashes, blob re-hash, PRAGMA integrity
+mdrv-db backup ~/.local/share/mdrv-db/app.example.id                 # → recovery/<ts>-offline + manifest (blake3)
+mdrv-db restore ~/.local/share/mdrv-db/app.example.id/recovery/<ts>-offline ~/.local/share/mdrv-db/app.example.id
+mdrv-db rebuild ~/.local/share/mdrv-db/app.example.id                # swap a corrupt app.db for the newest backup, keep the journal
+mdrv-db checkpoint ~/.local/share/mdrv-db/app.example.id --compact   # prune WAL ≤ applied_lsn (+ major compact)
+mdrv-db blob put ~/.local/share/mdrv-db/app.example.id big.bin       # streaming CAS upload (dedup by sha256)
 mdrv-db daemon run --once                            # run every scheduled job now, then exit
 mdrv-db daemon run                                   # scheduler + admin REST + console on 127.0.0.1:8300
 mdrv-db daemon run --port 8301 --console ./dist      # flags override config/defaults
 mdrv-db daemon status                                # per-slug last/next run, result, backups (add --json for scripts)
 mdrv-db daemon install                               # systemd --user unit for `daemon run`
+mdrv-db selftest                                     # 8 fault-injected crash scenarios; PASS = durability holds
+mdrv-db completion install                           # carapace spec for shell completions
+mdrv-db serve                                        # stub (exits 1): the admin REST + console live in `daemon run`
 ```
 
 `dump` runs fully offline (stopped owner or `recovery` copy); `verify|backup|restore|
@@ -127,28 +130,37 @@ verify = "weekly"
 [sched]
 data_root = "~/.local/share/mdrv-db"
 
-[db.main]
+[daemon] # server-mode defaults; --bind/--port flags win
+host = "127.0.0.1"
+port = 8300
+
+[db.app]
 owner = "alice" # engine name is NOT set here: it lives in live/ meta (stamped
 # by `init`), and a mismatched `name =` field makes the daemon
 # skip the slug (name-guard refuses the open)
-data_dir = "~/.local/share/mdrv-db/main.example.id"
+data_dir = "~/.local/share/mdrv-db/app.example.id"
 title = "Main app database" # human label shown in the console
 description = "Primary store for the main app" # free-form, optional
 labels = ["prod", "core"] # console filter chips, optional
-rpc = "127.0.0.1:8100/mdrv/rpc" # admin RPC when the owner app is up
+order = 1 # console display rank (PATCH /api/fleet/order rewrites ranks densely)
+
+[db.app.rpc] # admin RPC when the owner app is up (display-only in `config` output today)
+url = "http://127.0.0.1:8100/mdrv/rpc"
 token_env = "MAIN_ADMIN_TOKEN"
-[db.main.backup]
+
+[db.app.backup]
 cron = "daily"
 retention_days = 30 # or keep = 5 for count-based; min_free = "10G" guards backup disk (1G default floor, 0 = off)
 
-[db.main.app] # app-domain settings live under the app's section
+[db.app.myapp] # app-domain settings: ignored by the CLI + daemon, free for the owning app
 admins = ["alice"]
 ```
 
-Envelope knobs are generic fleet-wide; `[db.<slug>.<app>]` subtables belong to the owning app.
+Envelope knobs are generic fleet-wide; `[db.<slug>.<app>]` subtables belong to
+the owning app and are ignored by the CLI and daemon.
 
 `title`, `description`, and `labels` are editable from the console (PATCH
-`/api/slugs/{slug}/meta`) or `mdrv-db config --set 'db.main.title=...'`;
+`/api/slugs/{slug}/meta`) or `mdrv-db config --set 'db.app.title=...'`;
 edits go through `toml_edit` so comments and formatting in the file survive.
 
 Fleet display order: the console lists slugs by `order = N` (ascending),

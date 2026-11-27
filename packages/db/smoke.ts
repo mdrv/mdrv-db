@@ -49,7 +49,7 @@ const out = JSON.parse(
 		}),
 	),
 ) as { lsn: number; rows_changed: number }
-ok('execute returns lsn', out.lsn > 0 && out.rows_changed >= 1)
+ok('execute returns lsn + fence row (1 caller row + 1)', out.lsn > 0 && out.rows_changed === 2)
 
 const rows = JSON.parse(await db.query('SELECT id, k, v FROM kv')) as Array<{
 	id: number
