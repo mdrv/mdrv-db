@@ -12,6 +12,16 @@
  *     effectively exactly-once).
  */
 
+import { createHash, timingSafeEqual } from 'node:crypto'
+
+/** Compare a presented secret with the expected one without leaking it
+ *  through response time: both sides hashed to equal length (also covers a
+ *  different length), then a constant-time compare. */
+function secretEquals(given: unknown, want: string): boolean {
+	const digest = (s: string) => createHash('sha256').update(s).digest()
+	return timingSafeEqual(digest(String(given ?? '')), digest(want))
+}
+
 export interface SqlOpBody {
 	kind: 'Insert' | 'Upsert' | 'Update' | 'Delete'
 	table: string
@@ -41,15 +51,24 @@ export const v = {
 	null: 'Null' as const,
 	lsn: 'Lsn' as const,
 	text: (s: string) => ({ Text: s }),
-	int: (n: number) => ({ Int: Math.trunc(n) }),
+	int: (n: number) => ({ Int: safeInt(Math.trunc(n)) }),
 	real: (f: number) => ({ Real: f }),
+}
+
+/** Integers travel as 64-bit; a JS number is exact only up to 2^53-1.
+ *  Beyond that (or for NaN / Infinity) digits would silently change: refuse instead. */
+function safeInt(n: number): number {
+	if (!Number.isSafeInteger(n)) {
+		throw new RangeError(`not an exact integer in a JS number (must be within ±2^53-1): ${n}`)
+	}
+	return n
 }
 
 /** Wrap a JS value the way the engine expects (params + pk values). */
 export function wrap(x: unknown): unknown {
 	if (x === null || x === undefined) return 'Null'
-	if (typeof x === 'number') return Number.isInteger(x) ? { Int: x } : { Real: x }
-	if (typeof x === 'bigint') return { Int: Number(x) }
+	if (typeof x === 'number') return Number.isInteger(x) ? { Int: safeInt(x) } : { Real: x }
+	if (typeof x === 'bigint') return { Int: safeInt(Number(x)) }
 	if (typeof x === 'string') return { Text: x }
 	if (x instanceof Uint8Array) return { Blob: Buffer.from(x).toString('base64') }
 	throw new TypeError(`unsupported param type: ${typeof x}`)
@@ -98,10 +117,9 @@ export function eventsEndpoint(
 	opts: { token: string | ((req: Request) => boolean); limit?: number },
 ): (req: Request) => Promise<Response> {
 	return async (req: Request) => {
-		const authed = typeof opts.token === 'function'
-			? opts.token(req)
-			: (req.headers.get('x-events-token') ?? req.headers.get('authorization')?.replace(/^Bearer /, ''))
-				=== opts.token
+		const presented =
+			req.headers.get('x-events-token') ?? req.headers.get('authorization')?.replace(/^Bearer /, '')
+		const authed = typeof opts.token === 'function' ? opts.token(req) : secretEquals(presented, opts.token)
 		if (!authed) return Response.json({ error: 'unauthorized' }, { status: 401 })
 
 		const u = new URL(req.url)

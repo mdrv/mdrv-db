@@ -66,6 +66,13 @@ jobs:
           cp target/release/libmdrv_db_napi.so packages/db/mdrv-db.linux-x64-gnu.node
       - name: Smoke (the addon loaded by Bun)
         run: bun packages/db/smoke.ts
+      # the event kit smoke imports @mdrv/db: link the package in the repo
+      # (no registry copy), so it runs against the addon built above
+      - name: Event kit smoke
+        run: |
+          mkdir -p packages/db-events/node_modules/@mdrv
+          ln -sfn ../../../db packages/db-events/node_modules/@mdrv/db
+          bun packages/db-events/smoke.ts
 
   console:
     name: console build + embed freshness

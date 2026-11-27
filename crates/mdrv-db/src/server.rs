@@ -36,6 +36,10 @@ static CONSOLE: include_dir::Dir = include_dir::include_dir!("$CARGO_MANIFEST_DI
 
 const COOKIE: &str = "mdrv_db_session";
 
+/// A session lives as long as its cookie: seven days from login, with no
+/// sliding renewal (the cookie's Max-Age says the same).
+const SESSION_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
 /// The stop sequence publishes two events on purpose: the first reaches
 /// every open console, the second only wakes the streams (see `events`).
 const STOPPING_EVENT: &str = r#"{"type":"stopping"}"#;
@@ -45,7 +49,9 @@ pub(crate) struct App {
     jobs: RwLock<Vec<Job>>,
     config_path: PathBuf,
     token: String,
-    sessions: Mutex<HashSet<String>>,
+    /// session id -> created ms. Entries expire after `SESSION_TTL_MS`
+    /// (checked when used, swept at the next login).
+    sessions: Mutex<HashMap<String, i64>>,
     events: tokio::sync::broadcast::Sender<String>,
     states: Mutex<HashMap<String, JobState>>,
     /// slugs with an in-flight scheduled job (prevents re-fire every tick
@@ -128,7 +134,31 @@ fn cookie_of(headers: &HeaderMap) -> Option<String> {
 }
 
 fn authed(app: &App, headers: &HeaderMap) -> bool {
-    cookie_of(headers).is_some_and(|s| app.sessions.lock().map(|m| m.contains(&s)).unwrap_or(false))
+    let Some(sid) = cookie_of(headers) else {
+        return false;
+    };
+    let Ok(mut m) = app.sessions.lock() else {
+        return false;
+    };
+    match m.get(&sid).copied() {
+        Some(created) if session_alive(created, mdrv_db::now_ms()) => true,
+        Some(_) => {
+            m.remove(&sid); // expired: forget it here and now
+            false
+        }
+        None => false,
+    }
+}
+
+/// Is a session created at `created_ms` still valid at `now_ms`?
+fn session_alive(created_ms: i64, now_ms: i64) -> bool {
+    now_ms.saturating_sub(created_ms) <= SESSION_TTL_MS
+}
+
+/// Equality of two digests without a data-dependent branch: the login
+/// token compare must not leak the token byte by byte through timing.
+fn digests_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
 fn content_type(p: &str) -> &'static str {
@@ -204,10 +234,9 @@ async fn fallback(AxState(app): AxState<Arc<App>>, req: axum::extract::Request) 
 
 async fn login(AxState(app): AxState<Arc<App>>, Json(body): Json<serde_json::Value>) -> Response {
     let given = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
-    // Constant-time-ish compare via blake3 digests.
     let a = blake3::hash(given.as_bytes());
     let b = blake3::hash(app.token.as_bytes());
-    if a != b {
+    if !digests_equal(a.as_bytes(), b.as_bytes()) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "bad token"})),
@@ -215,10 +244,14 @@ async fn login(AxState(app): AxState<Arc<App>>, Json(body): Json<serde_json::Val
             .into_response();
     }
     let sid = urandom_hex(32);
+    let now = mdrv_db::now_ms();
     if app
         .sessions
         .lock()
-        .map(|mut m| m.insert(sid.clone()))
+        .map(|mut m| {
+            m.retain(|_, created| session_alive(*created, now));
+            m.insert(sid.clone(), now)
+        })
         .is_err()
     {
         return (StatusCode::INTERNAL_SERVER_ERROR, "session store").into_response();
@@ -863,7 +896,7 @@ pub(crate) fn serve(opts: Opts) -> Result<(), String> {
         jobs: RwLock::new(opts.jobs.clone()),
         config_path: opts.config_path.clone(),
         token,
-        sessions: Mutex::new(HashSet::new()),
+        sessions: Mutex::new(HashMap::new()),
         events: tx,
         states,
         running: Mutex::new(HashSet::new()),
@@ -1078,5 +1111,30 @@ mod tests {
         assert!(safe_console_path(&dir, "../mdrv-console-x/secret").is_none());
         assert!(safe_console_path(&dir, "sub/../../../etc/passwd").is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn session_lives_exactly_as_long_as_its_cookie() {
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+        assert!(session_alive(0, 0));
+        assert!(session_alive(0, 7 * DAY));
+        assert!(!session_alive(0, 7 * DAY + 1));
+        assert!(!session_alive(0, 400 * DAY));
+        // a clock that moved back: not expired by that
+        assert!(session_alive(1_000_000, 5));
+    }
+
+    #[test]
+    fn digest_compare_is_equality() {
+        let a = blake3::hash(b"token-a");
+        let b = blake3::hash(b"token-b");
+        let z = [0u8; 32];
+        assert!(digests_equal(a.as_bytes(), a.as_bytes()));
+        assert!(digests_equal(&z, &z));
+        assert!(!digests_equal(a.as_bytes(), b.as_bytes()));
+        // a single differing bit is enough
+        let mut one_bit = *a.as_bytes();
+        one_bit[31] ^= 1;
+        assert!(!digests_equal(a.as_bytes(), &one_bit));
     }
 }

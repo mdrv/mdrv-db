@@ -272,7 +272,7 @@ enum Cmd {
     /// pipeline points; the parent asserts durability + verify
     Selftest {
         /// Scratch root for the scenario databases
-        #[arg(default_value = "/tmp/mdrv-db-selftest", value_hint = ValueHint::DirPath)]
+        #[arg(default_value_os_t = std::env::temp_dir().join("mdrv-db-selftest"), value_hint = ValueHint::DirPath)]
         root: PathBuf,
     },
     /// Internal: selftest child (hidden)

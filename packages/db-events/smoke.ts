@@ -5,7 +5,9 @@
  */
 import { MdrvDb } from '@mdrv/db'
 import { rmSync } from 'node:fs'
-import { createConsumer, CURSOR_DDL, eventsEndpoint, OUTBOX_DDL, outboxOp } from './index.ts'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createConsumer, CURSOR_DDL, eventsEndpoint, OUTBOX_DDL, outboxOp, v, wrap } from './index.ts'
 
 let checks = 0
 const ok = (name: string, cond: boolean) => {
@@ -17,10 +19,28 @@ const ok = (name: string, cond: boolean) => {
 	console.log(`ok ${checks} - ${name}`)
 }
 
-const dir = (n: string) => `/tmp/mdrv-db-events-smoke-${n}-${Date.now()}`
+const dir = (n: string) => join(tmpdir(), `mdrv-db-events-smoke-${n}-${Date.now()}`)
 const P = dir('p')
 const C = dir('c')
 for (const d of [P, C]) rmSync(d, { recursive: true, force: true })
+
+// values: exact integers only, a bigint or number beyond 2^53-1 is refused
+const throws = (f: () => unknown) => {
+	try {
+		f()
+		return false
+	} catch (err) {
+		return err instanceof RangeError
+	}
+}
+ok(
+	'wrap: bigint within 2^53-1 travels as Int',
+	JSON.stringify(wrap(2n ** 53n - 1n)) === JSON.stringify({ Int: Number(2n ** 53n - 1n) }),
+)
+ok('wrap: bigint beyond 2^53-1 throws RangeError', throws(() => wrap(2n ** 53n)))
+ok('wrap: unsafe integer number throws RangeError', throws(() => wrap(Number.MAX_SAFE_INTEGER + 2)))
+ok('wrap: real and text', JSON.stringify(wrap(1.5)) === JSON.stringify({ Real: 1.5 }) && wrap('x') !== null)
+ok('v.int truncates, refuses NaN', v.int(2.5).Int === 2 && throws(() => v.int(Number.NaN)))
 
 const producer = new MdrvDb(P, 'events-producer', true)
 const consumer = new MdrvDb(C, 'events-consumer', true)
@@ -49,11 +69,11 @@ const r1 = JSON.parse(
 						table: 'members',
 						pk_col: 'id',
 						columns: ['id', 'mid', 'name'],
-						values: ['Lsn', { Text: 'ua' }, { Text: 'Umar' }],
+						values: ['Lsn', { Text: 'm1' }, { Text: 'Member One' }],
 						pk: 'Lsn',
 					},
 				},
-				outboxOp('mid', 'member_registered', { mid: 'ua', name: 'Umar' }),
+				outboxOp('mid', 'member_registered', { mid: 'm1', name: 'Member One' }),
 			],
 		}),
 	),
@@ -66,6 +86,13 @@ const base = `http://127.0.0.1:${server.port}`
 
 const noAuth = await fetch(`${base}/events`)
 ok('endpoint 401 without token', noAuth.status === 401)
+// a wrong token of another length must not slip through the hashed compare
+const wrongLen = await fetch(`${base}/events`, { headers: { 'x-events-token': 'sekrit-longer' } })
+ok('endpoint 401 with a wrong token (other length)', wrongLen.status === 401)
+const wrong = await fetch(`${base}/events`, { headers: { 'x-events-token': 'sekriu' } })
+ok('endpoint 401 with a wrong token (same length)', wrong.status === 401)
+const bearer = await fetch(`${base}/events`, { headers: { authorization: 'Bearer sekrit' } })
+ok('endpoint 200 with a Bearer token', bearer.status === 200)
 const empty = (await (await fetch(`${base}/events?since=999`, { headers: { 'x-events-token': 'sekrit' } })).json()) as {
 	events: unknown[]
 	last_seq: number
@@ -101,7 +128,7 @@ const roster = JSON.parse(await consumer.query('SELECT mid, name FROM roster')) 
 	name: string
 }>
 const cur = await consumerA.cursor()
-ok('consumer mirrored + cursor', roster.length === 1 && roster[0].name === 'Umar' && cur === r1.lsn)
+ok('consumer mirrored + cursor', roster.length === 1 && roster[0].name === 'Member One' && cur === r1.lsn)
 await consumerA.stop()
 
 // 3. emit more while consumer is down, then catch up
@@ -115,11 +142,11 @@ await producer.execute(
 					table: 'members',
 					pk_col: 'id',
 					columns: ['id', 'mid', 'name'],
-					values: ['Lsn', { Text: 'b2' }, { Text: 'Second' }],
+					values: ['Lsn', { Text: 'm2' }, { Text: 'Member Two' }],
 					pk: 'Lsn',
 				},
 			},
-			outboxOp('mid', 'member_registered', { mid: 'b2', name: 'Second' }),
+			outboxOp('mid', 'member_registered', { mid: 'm2', name: 'Member Two' }),
 		],
 	}),
 )
@@ -159,11 +186,11 @@ await producer.execute(
 					table: 'members',
 					pk_col: 'id',
 					columns: ['id', 'mid', 'name'],
-					values: ['Lsn', { Text: 'c3' }, { Text: 'Third' }],
+					values: ['Lsn', { Text: 'm3' }, { Text: 'Member Three' }],
 					pk: 'Lsn',
 				},
 			},
-			outboxOp('mid', 'member_registered', { mid: 'c3', name: 'Third' }),
+			outboxOp('mid', 'member_registered', { mid: 'm3', name: 'Member Three' }),
 		],
 	}),
 )

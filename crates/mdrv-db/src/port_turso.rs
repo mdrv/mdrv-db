@@ -29,9 +29,9 @@ impl TursoPort {
                 let mut conn: turso::Connection = db.connect()?;
                 use turso::transaction::TransactionBehavior;
                 conn.set_transaction_behavior(TransactionBehavior::Immediate);
-                // pragma returns a row; consume via query (default journal
-                // mode is fine — transactions run Immediate)
-                let _ = conn.query("PRAGMA journal_mode", ()).await?;
+                // No PRAGMAs are set here: the engine's defaults are kept,
+                // journal mode included (it is WAL). Transactions run
+                // Immediate, which is what the envelope relies on.
                 Ok::<turso::Connection, turso::Error>(conn)
             })
             .map_err(|e: turso::Error| e.to_string())?;
