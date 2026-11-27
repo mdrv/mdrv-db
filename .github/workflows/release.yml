@@ -290,11 +290,14 @@ jobs:
           chown -R builder:builder /home/builder/aur
           su builder -c "cd /home/builder/aur && makepkg --printsrcinfo > .SRCINFO"
       - name: Commit + push to AUR
+        # The commit carries the generic Actions bot identity: the package's
+        # maintainer on the AUR is the account behind AUR_SSH_PRIVATE_KEY,
+        # not the commit author.
         run: |
           V="${{ needs.release.outputs.version }}"
           su builder -c "cd /home/builder/aur && \
-            git config user.name 'Umar Alfarouk' && \
-            git config user.email 'medrivia@gmail.com' && \
+            git config user.name 'github-actions[bot]' && \
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com' && \
             git add -A && \
             { GIT_SSH_COMMAND='ssh -i ~/.ssh/id_ed25519' git commit -m 'updpkg: v$V' || echo 'aur: no changes for v$V'; } && \
             GIT_SSH_COMMAND='ssh -i ~/.ssh/id_ed25519' git push"
