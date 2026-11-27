@@ -1,4 +1,4 @@
-# Maintainer: mdrv-db maintainers
+# Maintainer: Umar Alfarouk <medrivia@gmail.com>
 pkgname=mdrv-db
 pkgver=@V@
 pkgrel=1
