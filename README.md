@@ -151,6 +151,22 @@ X.Y.Z.
 mdrv-db completion install
 ```
 
+## Nushell fleet console
+
+`nu/console.nu` is the fleet in a terminal: one table of every `[db.*]`
+entry with its next run, result and backup count, a preview pane, a filter,
+and `b` to back the highlighted slug up now. It needs
+[Nushell](https://www.nushell.sh) 0.117 or newer (its `tui` commands) and an
+`mdrv-db` on PATH; the data layer is `daemon status --json` and the only
+action is `daemon run <slug> --once`, so it runs offline against the fleet
+config, and the web console on `daemon run` stays the live side.
+
+```bash
+just nu-tui                                        # or: nu nu/console.nu
+MDRV_DB_CONFIG=fleet.toml just nu-tui              # a specific fleet config
+nu nu/console.nu | get selected?.slug              # take the picked slug instead
+```
+
 ## CLI
 
 ```bash

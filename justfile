@@ -76,6 +76,10 @@ publish-dry:
 release-verify *args:
     scripts/release-verify.sh {{args}}
 
+# the fleet console on the Nushell TUI (needs Nushell 0.117+ and mdrv-db on PATH; offline)
+nu-tui *args:
+    nu nu/console.nu {{args}}
+
 # the daemon and the console from the release binary (needs MDRV_DB_ADMIN_TOKEN)
 run config port="8300" host="127.0.0.1":
     MDRV_DB_ADMIN_TOKEN="${MDRV_DB_ADMIN_TOKEN:?set MDRV_DB_ADMIN_TOKEN}" \
