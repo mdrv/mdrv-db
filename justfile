@@ -72,9 +72,9 @@ publish-dry:
     scripts/binstall-check.sh
     cargo publish --dry-run --locked -p mdrv-db
 
-# after a release: tag, GitHub, crates.io, npm and the AUR all say x.y.z, and the AUR checksums the crate
-release-verify ver:
-    scripts/release-verify.sh {{ver}}
+# after a release: tag, GitHub, crates.io, npm and the AUR all say x.y.z, and the AUR checksums the crate; --wait rides out npm's processing minutes
+release-verify *args:
+    scripts/release-verify.sh {{args}}
 
 # the daemon and the console from the release binary (needs MDRV_DB_ADMIN_TOKEN)
 run config port="8300" host="127.0.0.1":

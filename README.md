@@ -134,7 +134,7 @@ just publish-dry     # versions, binstall metadata, the crate as crates.io would
 just bump 0.6.5      # moves the version, updates Cargo.lock, commits `chore: release v0.6.5`
 just tag             # an annotated tag v0.6.5 on a clean tree, checked the way a push checks it
 git push origin main --follow-tags   # starts the release workflow
-just release-verify 0.6.5            # once the workflow is through: GitHub, crates.io, npm, AUR
+just release-verify 0.6.5 --wait      # once the workflow is through: GitHub, crates.io, npm, AUR; npm lags minutes behind
 ```
 
 A release tag is annotated, and its commit carries the tag's version
