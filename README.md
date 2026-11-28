@@ -277,6 +277,33 @@ starting.
 - A skipped journal entry (`repair --skip-lsn`) is gone for good.
 - `daemon install` prints the systemd steps instead of running them, and is Linux-only.
 
+## Upgrading from 0.6.4
+
+Data directories and backups need no migration: a backup made by 0.6.4 verifies and
+restores as it is. What changes for an existing setup:
+
+- **Cron.** Weekdays count `0` = Sunday to `6` = Saturday (0.6.4 counted `1` as Sunday),
+  so read every schedule that names a weekday. A restricted day of month and a restricted
+  weekday match either day (0.6.4 wanted both); `+mon` asks for both. The `hourly` alias
+  runs every hour; it ran once a day at 00:00.
+- **Schedules that cannot fire** (such as `0 0 31 2 *`) are a config error: the daemon
+  names the slug and exits. 0.6.4 accepted them and ran the job daily. `next_run_ms` is
+  `null` once a schedule has run out (`never` in `daemon status`).
+- **`durability`** is a label with one value, `per-write` (`@mdrv/db-config` no longer
+  offers `group-commit-10ms`). The fsync setting is the owning app's: `fsyncEachWrite`.
+- **Recovery** names the entry it stops at. `mdrv-db repair --skip-lsn N` marks the listed
+  entries as aborted, so the database opens again.
+- **`query()`** takes a `WITH` query, a leading comment and a `;` inside a string literal,
+  and refuses everything but one `SELECT` or `VALUES` statement.
+- **Idempotency keys** are replayed only inside their 24 h window; an expired key runs
+  again (reported as `idem.replay.expired`).
+- **Event kit.** `wrap` and `v.int` throw a `RangeError` for an integer beyond 2^53-1,
+  `NaN` or `Infinity`. Sessions end after seven days on the server as well as in the browser.
+- **File modes.** Data directories, backups, the daemon state and config writes are
+  owner-only (0700 / 0600) on unix.
+- **Building from source** takes the pinned toolchain and the `turso` feature:
+  `cargo +1.99.1 install mdrv-db --locked --features turso`.
+
 ## Security
 
 See [SECURITY.md](SECURITY.md) for the support policy and how to report. In short: the
@@ -310,4 +337,5 @@ mdrv-db restore /tmp/mig ~/.local/share/mdrv-db/<slug> # writes the nested layou
   and/or `keep = N` (newest always kept); the disk guard skips a job when the backup volume
   has less free space than `min_free` (default 1 GiB, `0` disables). A skip is surfaced in
   status/SSE; nothing is ever auto-deleted.
-- releases: bump manifests, commit, tag `vX.Y.Z` (CI publishes crates.io + npm + AUR).
+- releases: `just bump`, `just tag`, one push. The workflow checks the tag first, then
+  publishes crates.io + npm + AUR ([Cutting a release](#cutting-a-release)).
