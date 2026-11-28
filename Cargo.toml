@@ -4,7 +4,7 @@ members = ["crates/mdrv-db", "crates/mdrv-db-napi"]
 
 [workspace.package]
 edition = "2021"
-version = "0.6.4"
+version = "0.6.5"
 license = "MIT"
 # Lower bound only (File::try_lock needs 1.89). The upper bound is the
 # toolchain, which cargo cannot express: with turso on 0.8.x the crate does

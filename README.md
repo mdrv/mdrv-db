@@ -22,7 +22,7 @@ report logs are first-class, all inspectable offline.
 
 ## Status
 
-Current release: **v0.6.4**. The data port is pinned to turso 0.8.4 (feature-gated).
+Current release: **v0.6.5**. The data port is pinned to turso 0.8.4 (feature-gated).
 
 | Piece | State |
 | --- | --- |
