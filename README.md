@@ -164,8 +164,16 @@ config, and the web console on `daemon run` stays the live side.
 ```bash
 just nu-tui                                        # or: nu nu/console.nu
 MDRV_DB_CONFIG=fleet.toml just nu-tui              # a specific fleet config
+nu nu/console.nu --server 127.0.0.1:8300           # a fleet a running daemon serves
 nu nu/console.nu | get selected?.slug              # take the picked slug instead
 ```
+
+With `--server <url>` the same table comes from a running daemon over the
+admin REST: the console logs in with `$env.MDRV_DB_ADMIN_TOKEN`, reads
+`/api/status`, and backs up through `POST /api/slugs/<slug>/backup`, so the
+fleet can be on another machine. There is no live events pane on purpose: a
+hook that returns data replaces the table and also stops every stream piped
+into a widget, so an `/api/events` log would freeze at the first refresh.
 
 ## CLI
 
