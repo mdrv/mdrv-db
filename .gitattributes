@@ -1,0 +1,3 @@
+# The same bytes on every platform. The Windows runner's git (and a Windows
+# clone) would otherwise write CRLF, and bash does not read a CRLF script.
+* text=auto eol=lf

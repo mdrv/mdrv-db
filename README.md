@@ -104,9 +104,11 @@ toolchain bound.
 ## Developing
 
 `just` is the one door: `just` lists the recipes, and `prek.toml` only calls
-them, so a commit, a push and CI run the same checks. The scripts need bash 4
-or newer and ShellCheck (bash 3.2, the one macOS ships with, is not tested);
-the rest needs `cargo`, `bun` and the pinned Rust toolchain.
+them, so a commit, a push and CI run the same checks. The scripts need bash and
+ShellCheck. The release scripts were run under bash 3.2.57 as well, the bash macOS
+ships with, though on Linux: the BSD tools of a Mac were not exercised. The test
+scripts ran on Linux with bash 5 only. The rest needs `cargo`, `bun` and the pinned
+Rust toolchain.
 
 ```bash
 just check   # fmt, shellcheck, versions in sync, binstall metadata: what a commit runs
