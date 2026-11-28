@@ -9,8 +9,9 @@
 # Keys: arrows/hjkl move · b backup now · / filter · r refresh ·
 #       Enter return the selected slug · q quit.
 #
-# Requires Nushell 0.117 or newer (the `tui` command family) and an
-# `mdrv-db` 0.6.5 or newer on PATH.
+# Requires Nushell 0.117 or newer (the `tui` command family); offline also
+# an `mdrv-db` 0.6.5 or newer on PATH, server mode instead `curl` and
+# `MDRV_DB_ADMIN_TOKEN`.
 #
 # Offline (the default), everything runs against the fleet config
 # (`$MDRV_DB_CONFIG` or the default path): the data layer is
@@ -31,14 +32,16 @@
 # The row both data layers produce. `detail`, `last_backup`, `cron` and
 # `lsn` ride along in every row so the preview pane needs no second call,
 # and the table shows only four columns. `next_run_ms` is null without a
-# schedule (or once one has run out: the 0.6.5 semantics), and the epoch
-# values are milliseconds, which `into datetime` reads as nanoseconds.
+# schedule (or once one has run out: the 0.6.5 semantics); the epoch
+# values are milliseconds, which `into datetime` reads as nanoseconds,
+# and the result is rendered in the machine's zone, the way
+# `mdrv-db daemon status` prints it.
 def row-of [e] {
     {
         next: (if $e.next_run_ms == null {
             "-"
         } else {
-            $e.next_run_ms * 1_000_000 | into datetime | format date '%m-%d %H:%M'
+            $e.next_run_ms * 1_000_000 | into datetime | date to-timezone local | format date '%m-%d %H:%M'
         }),
         slug: $e.slug,
         result: $e.last_result,
@@ -56,24 +59,63 @@ def sorted [] {
     sort-by {|r| if $r.next_ms == null { 1 } else { 0 }}
 }
 
-# The offline data layer: every [db.*] entry of the fleet config.
+# The offline data layer: every [db.*] entry of the fleet config. A
+# missing binary or config must fail with the CLI's own words, and a
+# config without [db.*] entries must say so, not die in a parse error.
 export def rows [] {
-    ^mdrv-db daemon status --json
-    | from json
-    | each {|r| row-of $r }
-    | sorted
+    let out = (^mdrv-db daemon status --json | complete)
+    if $out.exit_code != 0 {
+        let why = ($out.stderr | str trim)
+        error make { msg: (if ($why | is-empty) { 'mdrv-db daemon status failed' } else { $why }) }
+    }
+    let slugs = (json-list $out.stdout 'the fleet config has no [db.*] entries: nothing to show')
+    $slugs | each {|r| row-of $r } | sorted
 }
 
-# Log in to a daemon and keep the session in a cookie jar. The jar is a
-# temp file the caller removes when it is done with the session.
+# `--server <url>` in any spelling: add the scheme, drop a trailing
+# slash (a `//login` path falls through to the web console's HTML).
+def base-url [u] {
+    let base = (if ($u | str starts-with 'http') { $u } else { 'http://' + $u })
+    $base | str trim --right --char '/'
+}
+
+# nu's `from json` hands text that does not look like JSON back as a
+# string, and raises on text that does; either way the answer is wrong,
+# and both must end in one clear error.
+def json-record [body, why] {
+    let parsed = (try { $body | from json } catch {
+        error make { msg: $why }
+    })
+    if ($parsed | describe | str starts-with 'record') { $parsed } else {
+        error make { msg: $why }
+    }
+}
+
+def json-list [body, why] {
+    let parsed = (try { $body | from json } catch {
+        error make { msg: $why }
+    })
+    let d = ($parsed | describe)
+    if (($d | str starts-with 'list') or ($d | str starts-with 'table')) {
+        $parsed
+    } else {
+        error make { msg: $why }
+    }
+}
+
+# Log in to a daemon and keep the session in a cookie jar. The token is
+# piped (never an argv element), the body is not suppressed with -f so a
+# refused token reaches the check below, and the jar is a temp file the
+# caller removes when it is done with the session.
 export def login [url] {
+    let url = (base-url $url)
     let tok = ($env.MDRV_DB_ADMIN_TOKEN? | default "")
     if ($tok | is-empty) {
         error make { msg: "set MDRV_DB_ADMIN_TOKEN to log in to the server" }
     }
     let jar = (mktemp)
-    let resp = (curl -fsS -c $jar -H 'content-type: application/json'
-        -d ({token: $tok} | to json) ($url + '/login') | from json)
+    let body = (({token: $tok} | to json) | curl -sS -c $jar -H 'content-type: application/json' -d @- ($url + '/login'))
+    let resp = (json-record $body $"($url) refused the admin token")
     if ($resp.ok? != true) {
         rm -f $jar
         error make { msg: $"($url) refused the admin token" }
@@ -81,13 +123,22 @@ export def login [url] {
     $jar
 }
 
-# The server data layer: the same rows, from a running daemon.
+# Close the session and the jar. Best effort on both: after Ctrl-C, a
+# headless run or any other raise, the session id must not outlive the
+# console (it would stay valid for days).
+def end-session [url, jar] {
+    try { curl -fs -b $jar -X POST ($url + '/logout') | ignore }
+    rm -f $jar
+}
+
+# The server data layer: the same rows, from a running daemon. Errors are
+# silent on stderr (it would draw over the screen) but still raise, which
+# the status bar renders.
 export def rows-server [url, jar] {
-    curl -fsS -b $jar ($url + '/api/status')
-    | from json
-    | get slugs
-    | each {|e| row-of $e }
-    | sorted
+    let url = (base-url $url)
+    let body = (curl -fs -b $jar ($url + '/api/status'))
+    let data = (json-record $body 'the daemon did not answer with fleet data: session expired, or the server is down')
+    ($data.slugs? | default []) | each {|e| row-of $e } | sorted
 }
 
 # Back up the highlighted slug once, then hand the fresh fleet back so the
@@ -95,13 +146,24 @@ export def rows-server [url, jar] {
 # screen) while a failing call still raises, and the hook contract renders
 # the error on the status bar while the console stays open.
 export def backup-now [state] {
-    ^mdrv-db daemon run $state.selected.slug --once | ignore
+    let slug = ($state.selected?.slug? | default '')
+    if ($slug | is-empty) {
+        error make { msg: 'nothing selected' }
+    }
+    ^mdrv-db daemon run $slug --once | ignore
     rows
 }
 
 export def backup-now-server [state, url, jar] {
-    curl -fsS -b $jar -X POST ($url + '/api/slugs/' + $state.selected.slug + '/backup')
-        | ignore
+    let slug = ($state.selected?.slug? | default '')
+    if ($slug | is-empty) {
+        error make { msg: 'nothing selected' }
+    }
+    if ($slug =~ '[/?#]') {
+        error make { msg: $"slug '($slug)' is not a plain name" }
+    }
+    let url = (base-url $url)
+    curl -fs -b $jar -X POST ($url + '/api/slugs/' + $slug + '/backup') | ignore
     rows-server $url $jar
 }
 
@@ -127,14 +189,14 @@ dir: ($row.dir)
     | tui label --status $statusline
 }
 
-# The offline tree, driven headless by the tests.
+# The offline tree, driven headless with `tui debug`.
 export def build [] {
-    tree {|| rows } {|state| backup-now $state } "b backup now  / filter  r refresh  Enter pick slug  q quit"
+    tree {|| rows } {|state| backup-now $state } 'b backup · / filter · r refresh · Enter pick · q quit'
 }
 
 # The server tree: the same layout, the daemon's data, the URL on show.
 export def build-server [url, jar] {
-    let line = $"($url)  b backup now  / filter  r refresh  Enter pick slug  q quit"
+    let line = $"($url) · b backup · / filter · r refresh · Enter pick · q quit"
     tree {|| rows-server $url $jar } {|state| backup-now-server $state $url $jar } $line
 }
 
@@ -142,10 +204,15 @@ def main [--server: string = ""] {
     if ($server | is-empty) {
         build | tui run --refresh 5sec {|state| rows }
     } else {
-        let url = (if ($server | str starts-with 'http') { $server } else { 'http://' + $server })
+        let base = (if ($server | str starts-with 'http') { $server } else { 'http://' + $server })
+        let url = ($base | str trim --right --char '/')
         let jar = (login $url)
-        build-server $url $jar
-        | tui run --refresh 5sec {|state| rows-server $url $jar }
-        rm -f $jar
+        try {
+            build-server $url $jar | tui run --refresh 5sec {|state| rows-server $url $jar }
+        } catch {|err|
+            end-session $url $jar
+            error make { msg: $err.msg }
+        }
+        end-session $url $jar
     }
 }

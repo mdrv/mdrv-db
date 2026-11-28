@@ -155,11 +155,12 @@ mdrv-db completion install
 
 `nu/console.nu` is the fleet in a terminal: one table of every `[db.*]`
 entry with its next run, result and backup count, a preview pane, a filter,
-and `b` to back the highlighted slug up now. It needs
-[Nushell](https://www.nushell.sh) 0.117 or newer (its `tui` commands) and an
-`mdrv-db` on PATH; the data layer is `daemon status --json` and the only
-action is `daemon run <slug> --once`, so it runs offline against the fleet
-config, and the web console on `daemon run` stays the live side.
+and `b` to back the highlighted slug up now. Offline it needs
+[Nushell](https://www.nushell.sh) 0.117 or newer (its `tui` commands), an
+`mdrv-db` 0.6.5 or newer on PATH, and nothing else: the data layer is
+`daemon status --json` and the only action is `daemon run <slug> --once`,
+against the fleet config, while the web console on `daemon run` stays the
+live side.
 
 ```bash
 just nu-tui                                        # or: nu nu/console.nu
@@ -171,9 +172,11 @@ nu nu/console.nu | get selected?.slug              # take the picked slug instea
 With `--server <url>` the same table comes from a running daemon over the
 admin REST: the console logs in with `$env.MDRV_DB_ADMIN_TOKEN`, reads
 `/api/status`, and backs up through `POST /api/slugs/<slug>/backup`, so the
-fleet can be on another machine. There is no live events pane on purpose: a
-hook that returns data replaces the table and also stops every stream piped
-into a widget, so an `/api/events` log would freeze at the first refresh.
+fleet can be on another machine. This mode needs `curl` and the token, and
+no fleet config or local data directories. There is no live events pane on
+purpose: a hook that returns data replaces the table and also stops every
+stream piped into a widget, so an `/api/events` log would freeze at the
+first refresh.
 
 ## CLI
 
