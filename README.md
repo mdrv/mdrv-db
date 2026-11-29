@@ -166,6 +166,7 @@ live side.
 just nu-tui                                        # or: nu nu/console.nu
 MDRV_DB_CONFIG=fleet.toml just nu-tui              # a specific fleet config
 nu nu/console.nu --server 127.0.0.1:8300           # a fleet a running daemon serves
+nu nu/console.nu --inspect ~/.local/share/mdrv-db/app.example.id   # one database, read-only
 nu nu/console.nu | get selected?.slug              # the picked slug, empty after q
 ```
 
@@ -177,6 +178,17 @@ no fleet config or local data directories. There is no live events pane on
 purpose: a hook that returns data replaces the table and also stops every
 stream piped into a widget, so an `/api/events` log would freeze at the
 first refresh.
+
+With `--inspect <dir>` the same script looks at one database, read-only, on
+three pages: Report, the engine's own log (`dump report`, newest first, at
+most its 5000 newest rows, and the tab title says when there are more);
+Backups, one row per finished backup under `recovery/`; and Summary, what
+`info` prints plus whatever `dump report` reported about rows it could not
+decode. `1` to `3` or `[` and `]` switch pages, Tab reaches the filter box
+of the page shown, and Enter picks a row. Nothing in this mode writes: no
+backup, verify or repair. `mdrv-db info` runs first, so a directory that is
+not a database, or one a running backup holds, stops the console with the
+CLI's own words before any page opens.
 
 Once the TUI closed, the script is `{action, page, selected}` on Enter, with
 the picked row under `selected`, and nothing on `q`.

@@ -76,7 +76,7 @@ publish-dry:
 release-verify *args:
     scripts/release-verify.sh {{args}}
 
-# the fleet console on the Nushell TUI (needs Nushell 0.117+ and mdrv-db on PATH; offline)
+# the fleet console on the Nushell TUI (needs Nushell 0.117+ and mdrv-db on PATH; offline; `--inspect <dir>` for one database, read-only)
 nu-tui *args:
     nu nu/console.nu {{args}}
 

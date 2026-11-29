@@ -4,10 +4,13 @@
 #   just nu-tui                 # offline: the fleet config at its default path
 #   MDRV_DB_CONFIG=fleet.toml just nu-tui
 #   nu nu/console.nu --server 127.0.0.1:8300    # the fleet a running daemon serves
+#   nu nu/console.nu --inspect ~/.local/share/mdrv-db/app   # one stopped database
 #   nu nu/console.nu | get selected?.slug   # the picked slug, empty after q
 #
 # Keys: arrows/hjkl move · b backup now · / filter · r refresh ·
 #       Enter return the selected slug · q quit.
+# Inspector: 1-3 or [ ] pages · Tab to the filter box of the page shown
+#       (Esc clears, Esc again or Tab leaves it) · Enter pick a row · q quit.
 # Once the TUI closed the script is `{action, page, selected}` on Enter and
 # nothing on `q`.
 #
@@ -30,6 +33,15 @@
 # `daemon run` is the live side. The offline surgery verbs (verify,
 # repair, restore) are absent from both modes: they refuse a running
 # owner, and a console is where wrong keys are easy.
+#
+# `--inspect <dir>` is the third mode, for one database whose owner is
+# stopped: three pages, read-only. Report is the engine's own log
+# (`dump report`, in the machine's zone), its newest rows up to a cap the
+# tab title names, Backups one row per finished backup (the manifests
+# under recovery/), Summary what `info` prints and what `dump report`
+# had to say about rows it could not decode. Each page has its own
+# filter box. Nothing there writes: no backup, verify or repair, because
+# a console is where wrong keys are easy.
 
 # The row both data layers produce. `detail`, `last_backup`, `cron` and
 # `lsn` ride along in every row so the preview pane needs no second call,
@@ -209,6 +221,162 @@ export def build-server [url, jar] {
     tree {|| rows-server $url $jar } {|state| backup-now-server $state $url $jar } $line
 }
 
+# ---- Inspector: one stopped database, read-only -------------------------
+
+# `dump report` hands out its oldest rows first and, unless told otherwise,
+# only a hundred of them, while the log keeps about 64 MB of the newest
+# entries. The inspector reads the other end: this many of the newest rows,
+# and the tab title says when there are more.
+const report_cap = 5000
+
+def human [b] {
+    if $b >= 1073741824 {
+        (($b / 1073741824.0) | math round --precision 1 | into string) + ' GiB'
+    } else if $b >= 1048576 {
+        (($b / 1048576.0) | math round --precision 1 | into string) + ' MiB'
+    } else {
+        (($b / 1024.0) | math round --precision 1 | into string) + ' KiB'
+    }
+}
+
+# `dump report --json` numbers the levels the way the engine stores them.
+def level-name [n] {
+    match $n { 0 => 'debug', 1 => 'info', 2 => 'warn', 3 => 'error', _ => '?' }
+}
+
+# One row's `data` for the preview: indented when it is a JSON container,
+# as it came otherwise. Decided by the text's shape, because `from json`
+# hands non-JSON text back as a string instead of failing. Done for the
+# highlighted row only, so a long log stays cheap.
+def pretty [detail] {
+    let t = ($detail | str trim)
+    if not ($t starts-with '{' or $t starts-with '[') {
+        return $detail
+    }
+    try { $t | from json | to json --indent 2 } catch { $detail }
+}
+
+# The engine's own report log of one database, newest first. The JSON form
+# carries the time as epoch milliseconds, so nothing here leans on the text
+# layout. `data` stays the JSON text it came as. `dump report` exits 2 when
+# it could not decode every row and says why on stderr: that comes back as
+# `notes`, for the Summary page.
+export def report-rows [dir, limit] {
+    let out = (^mdrv-db dump report --json --reverse --limit $limit $dir | complete)
+    if $out.exit_code not-in [0 2] {
+        let why = ($out.stderr | str trim)
+        error make { msg: (if ($why | is-empty) { $"mdrv-db dump report failed for ($dir)" } else { $why }) }
+    }
+    let rows = ($out.stdout | lines | each {|l|
+        let r = ($l | from json)
+        {
+            time: ($r.ts_ms * 1_000_000 | into datetime | date to-timezone local | format date '%m-%d %H:%M:%S'),
+            level: (level-name $r.level),
+            event: $r.event,
+            detail: $r.data,
+        }
+    })
+    { rows: $rows, notes: ($out.stderr | lines) }
+}
+
+# What `info` counted in the report keyspace, or nothing. The figure is an
+# estimate, hence the `≈` the CLI prints in front of it.
+def report-total [summary] {
+    let hit = ($summary | parse -r '^\s*report\s+entries≈(?<n>\d+)')
+    if ($hit | is-empty) { null } else { $hit.0.n | into int }
+}
+
+# One row per finished backup, newest first: the directories under
+# recovery/ that have a manifest, read by nu itself. The listing is `ls`
+# on the literal path, for two reasons: the hidden `.<name>.partial`
+# directory a crashed backup leaves behind does have a manifest (it is
+# written before the publish rename) and `ls` leaves dot entries out,
+# where a glob lists them; and a `[`, `*` or `?` in a directory name
+# would be pattern syntax to a glob. Sorting is by the manifest's
+# `created_at` number; the shown `MM-DD HH:MM` would sort wrong across
+# New Year. A manifest nu cannot read still gets a row, marked.
+export def backup-rows [dir] {
+    let root = ($dir | path join 'recovery')
+    let dirs = (if ($root | path exists) { ls $root | where type == dir | get name } else { [] })
+    $dirs
+    | where {|bdir| ($bdir | path join 'manifest.json') | path exists }
+    | each {|bdir|
+        let name = ($bdir | path basename)
+        try {
+            let m = (open ($bdir | path join 'manifest.json'))
+            {
+                created: ($m.created_at * 1_000_000 | into datetime | date to-timezone local | format date '%m-%d %H:%M'),
+                name: $name,
+                lsn: ($m.applied_lsn | default '-'),
+                files: ($m.files | length),
+                bytes: (human ($m.files | get bytes | math sum)),
+                dir: $bdir,
+                engine: ($m.engine_version | default '-'),
+                order: $m.created_at,
+            }
+        } catch {
+            { created: '?', name: $name, lsn: '-', files: '-', bytes: '-', dir: $bdir, engine: 'manifest unreadable', order: 0 }
+        }
+    }
+    | sort-by --reverse order
+    | reject order
+}
+
+export def info-lines [dir] {
+    let out = (^mdrv-db info $dir | complete)
+    if $out.exit_code != 0 {
+        let why = ($out.stderr | str trim)
+        error make { msg: (if ($why | is-empty) { $"mdrv-db info failed for ($dir)" } else { $why }) }
+    }
+    $out.stdout | lines
+}
+
+# One filter box per table, inside its page: a search wrapping the tabs
+# would filter every page at once, and a word typed on Report blanks
+# Backups, whose rows do not contain it. The boxes carry no `--bind`: with
+# two boxes bound to the same key the first one wins on every page, and
+# the focus lands in a box on a hidden page. Tab reaches the box of the
+# page shown; Esc clears the query, Esc again leaves the box, Tab leaves
+# it with the filter kept.
+def inspect-tree [dir, summary] {
+    let rep = (report-rows $dir $report_cap)
+    let shown = ($rep.rows | length)
+    let total = (report-total $summary)
+    let title = (if $shown < $report_cap {
+        'Report'
+    } else if ($total | describe) == 'nothing' {
+        $"Report, newest ($shown)"
+    } else {
+        $"Report, newest ($shown) of ≈($total)"
+    })
+    let notes = (if ($rep.notes | is-empty) { [] } else { ['' 'dump report said:'] ++ $rep.notes })
+    tui tab $title [
+        ($rep.rows | tui table --id report --columns [time level event] | tui search --placeholder 'filter')
+        (tui preview --title 'detail' {|row| $"($row.time)  ($row.level)  ($row.event)\n\n(pretty $row.detail)" })
+    ]
+    | tui tab 'Backups' [
+        (backup-rows $dir | tui table --id backups --columns [created name lsn files bytes] | tui search --placeholder 'filter')
+        (tui preview --title 'backup' {|row| $"dir: ($row.dir)\nengine: ($row.engine)\nfiles: ($row.files), ($row.bytes)" })
+    ]
+    | tui tab 'Summary' [
+        (($summary ++ $notes) | tui log --title 'mdrv-db info')
+    ]
+    | tui bind / {|state| error make { msg: 'Tab to the filter box' } }
+    | tui label --titlebar $"mdrv-db ($dir | path basename)"
+    | tui label --status '1-3 or [ ] tabs · Tab filter · Enter pick · q quit'
+}
+
+# The inspector tree, without `tui run`, for `tui debug`. `mdrv-db info`
+# runs first: a directory that is not a database stops here, with the
+# CLI's own words, instead of opening three empty pages.
+export def build-inspect [dir] {
+    if not ($dir | path exists) {
+        error make { msg: $"no directory ($dir)" }
+    }
+    let summary = (info-lines $dir)
+    inspect-tree $dir $summary
+}
+
 # What leaves the script once the TUI closed: on Enter `{action, page,
 # selected}` with the picked row under `selected`, on `q` a null (a bare
 # `if` would end the pipeline empty, and `get` after it fails), so a run
@@ -218,8 +386,13 @@ def picked [result] {
     if $result.action == 'submit' { $result | select action page selected } else { null }
 }
 
-def main [--server: string = ""] {
-    let result = (if ($server | is-empty) {
+def main [--server: string = "", --inspect: string = ""] {
+    if (not ($inspect | is-empty)) and (not ($server | is-empty)) {
+        error make { msg: 'pass --server or --inspect, not both' }
+    }
+    let result = (if not ($inspect | is-empty) {
+        build-inspect $inspect | tui run
+    } else if ($server | is-empty) {
         build | tui run --refresh 5sec {|state| rows }
     } else {
         let base = (if ($server | str starts-with 'http') { $server } else { 'http://' + $server })
