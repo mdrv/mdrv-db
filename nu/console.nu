@@ -4,10 +4,12 @@
 #   just nu-tui                 # offline: the fleet config at its default path
 #   MDRV_DB_CONFIG=fleet.toml just nu-tui
 #   nu nu/console.nu --server 127.0.0.1:8300    # the fleet a running daemon serves
-#   nu nu/console.nu | get selected?.slug   # take the picked slug's id instead
+#   nu nu/console.nu | get selected?.slug   # the picked slug, empty after q
 #
 # Keys: arrows/hjkl move · b backup now · / filter · r refresh ·
 #       Enter return the selected slug · q quit.
+# Once the TUI closed the script is `{action, page, selected}` on Enter and
+# nothing on `q`.
 #
 # Requires Nushell 0.117 or newer (the `tui` command family); offline also
 # an `mdrv-db` 0.6.5 or newer on PATH, server mode instead `curl` and
@@ -105,8 +107,10 @@ def json-list [body, why] {
 
 # Log in to a daemon and keep the session in a cookie jar. The token is
 # piped (never an argv element), the body is not suppressed with -f so a
-# refused token reaches the check below, and the jar is a temp file the
-# caller removes when it is done with the session.
+# refused token reaches the check below, and the jar is a temp file: it
+# goes on every way out of here that leaves no session behind (a failed
+# call, an answer that is not JSON, a refused token), and the caller
+# removes it when it is done with the session.
 export def login [url] {
     let url = (base-url $url)
     let tok = ($env.MDRV_DB_ADMIN_TOKEN? | default "")
@@ -114,8 +118,13 @@ export def login [url] {
         error make { msg: "set MDRV_DB_ADMIN_TOKEN to log in to the server" }
     }
     let jar = (mktemp)
-    let body = (({token: $tok} | to json) | curl -sS -c $jar -H 'content-type: application/json' -d @- ($url + '/login'))
-    let resp = (json-record $body $"($url) refused the admin token")
+    let resp = (try {
+        let body = (({token: $tok} | to json) | curl -sS -c $jar -H 'content-type: application/json' -d @- ($url + '/login'))
+        json-record $body $"($url) refused the admin token"
+    } catch {|err|
+        rm -f $jar
+        error make { msg: $err.msg }
+    })
     if ($resp.ok? != true) {
         rm -f $jar
         error make { msg: $"($url) refused the admin token" }
@@ -200,19 +209,30 @@ export def build-server [url, jar] {
     tree {|| rows-server $url $jar } {|state| backup-now-server $state $url $jar } $line
 }
 
+# What leaves the script once the TUI closed: on Enter `{action, page,
+# selected}` with the picked row under `selected`, on `q` a null (a bare
+# `if` would end the pipeline empty, and `get` after it fails), so a run
+# on a terminal ends quietly and `| get selected?.slug` is empty when
+# nothing was picked.
+def picked [result] {
+    if $result.action == 'submit' { $result | select action page selected } else { null }
+}
+
 def main [--server: string = ""] {
-    if ($server | is-empty) {
+    let result = (if ($server | is-empty) {
         build | tui run --refresh 5sec {|state| rows }
     } else {
         let base = (if ($server | str starts-with 'http') { $server } else { 'http://' + $server })
         let url = ($base | str trim --right --char '/')
         let jar = (login $url)
-        try {
+        let run = (try {
             build-server $url $jar | tui run --refresh 5sec {|state| rows-server $url $jar }
         } catch {|err|
             end-session $url $jar
             error make { msg: $err.msg }
-        }
+        })
         end-session $url $jar
-    }
+        $run
+    })
+    picked $result
 }
