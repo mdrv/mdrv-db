@@ -4,42 +4,232 @@
 //! was split out (same logic, no napi). Gated behind the
 //! optional `turso` feature so embedders that bring their own
 //! [`DataPort`] never compile a SQL engine. Holding the port takes the
-//! turso file lock — the owning app must not have the DB open elsewhere.
+//! turso file lock, so the owning app must not have the DB open elsewhere.
+//!
+//! The connection is replaceable. An I/O failure inside a transaction (a
+//! disk that ran full) can leave turso owing a rollback it cannot run:
+//! from then on every call on that connection starts with "cannot
+//! rollback - no transaction is active", and nothing in turso's public
+//! API clears that. So the port drops such a connection and opens the
+//! database again: right away when a call meets the owed rollback at
+//! its entry, otherwise at the next call. While the slot is closed the
+//! turso file lock is free, and an open that fails (the disk is still
+//! full) is only an error for the calls that tried.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use crate::port::{DataPort, QueryOut, Stmt};
 use crate::PortValue;
 
+/// How the database is opened. Kept as a hook: every reopen goes
+/// through the same door, and a test hands in failing I/O through it.
+type DbBuilder = Box<dyn Fn(&str) -> turso::Builder + Send + Sync>;
+
+/// What the port holds right now.
+enum Slot {
+    Open(turso::Connection),
+    /// The last connection was dropped (it could not be trusted any
+    /// more). The next call opens the database again.
+    Closed,
+}
+
+/// Why a call stopped, and what may follow.
+enum Refusal {
+    /// Turso refused before anything of the call ran: the rollback it
+    /// still owes from an earlier failure. Nothing happened, so the call
+    /// is made once more on a new connection.
+    Entry(turso::Error),
+    /// There is no connection and the database would not open. Nothing
+    /// runs until a later call can open it.
+    Open(String),
+    /// A statement of ours, its rollback or its commit failed. The call
+    /// is answered with this and is never made again.
+    Inside(String),
+}
+
+impl Refusal {
+    /// Sort an error raised where turso acts before our statement does:
+    /// either the rollback it owes, or the statement's own failure.
+    fn at_entry(e: turso::Error) -> Self {
+        if owed_rollback_fails(&e) {
+            Refusal::Entry(e)
+        } else {
+            Refusal::Inside(e.to_string())
+        }
+    }
+
+    /// The same for a call with no transaction of its own. An I/O error
+    /// there spends the connection as well: nothing it cached is trusted
+    /// after one, rollback or not.
+    fn autocommit(e: turso::Error, spent: &mut Option<String>) -> Self {
+        if is_io_error(&e) {
+            *spent = Some(e.to_string());
+        }
+        Refusal::at_entry(e)
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::Entry(e) => write!(f, "the connection owed a rollback: {e}"),
+            Refusal::Open(e) => write!(f, "no connection, opening the database again failed: {e}"),
+            Refusal::Inside(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// The text of a transaction turso cannot end on this connection: it
+/// believes one is open ("cannot start a transaction within a
+/// transaction") or it rolls one back that is gone ("cannot rollback -
+/// no transaction is active"). The text is all turso shows for it: its
+/// SDK keeps these as a plain string.
+fn owed_rollback_fails(e: &turso::Error) -> bool {
+    match e {
+        turso::Error::Error(s) => {
+            s.contains("no transaction is active") || s.contains("within a transaction")
+        }
+        _ => false,
+    }
+}
+
+fn is_io_error(e: &turso::Error) -> bool {
+    matches!(e, turso::Error::IoError(..))
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s
+    } else {
+        "(no message)"
+    }
+}
+
 pub struct TursoPort {
     rt: tokio::runtime::Runtime,
-    conn: Mutex<turso::Connection>,
+    db_path: PathBuf,
+    builder: DbBuilder,
+    slot: Mutex<Slot>,
+    reopens: AtomicU64,
+    last_reopen: Mutex<Option<String>>,
 }
 
 impl TursoPort {
     pub fn open(db_path: PathBuf) -> Result<Self, String> {
+        Self::open_with(db_path, Box::new(turso::Builder::new_local))
+    }
+
+    fn open_with(db_path: PathBuf, builder: DbBuilder) -> Result<Self, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        let conn = rt
-            .block_on(async {
-                let path = db_path.display().to_string();
-                let db = turso::Builder::new_local(&path).build().await?;
-                let mut conn: turso::Connection = db.connect()?;
-                use turso::transaction::TransactionBehavior;
-                conn.set_transaction_behavior(TransactionBehavior::Immediate);
-                // No PRAGMAs are set here: the engine's defaults are kept,
-                // journal mode included (it is WAL). Transactions run
-                // Immediate, which is what the envelope relies on.
-                Ok::<turso::Connection, turso::Error>(conn)
-            })
-            .map_err(|e: turso::Error| e.to_string())?;
-        Ok(TursoPort {
+        let port = TursoPort {
             rt,
-            conn: Mutex::new(conn),
+            db_path,
+            builder,
+            slot: Mutex::new(Slot::Closed),
+            reopens: AtomicU64::new(0),
+            last_reopen: Mutex::new(None),
+        };
+        // The first open is not a reopen: when it fails there is nothing
+        // to heal and the caller gets turso's words.
+        let mut slot = port.lock_slot();
+        port.connect(&mut slot)
+            .map_err(|e: turso::Error| e.to_string())?;
+        drop(slot);
+        Ok(port)
+    }
+
+    /// The slot, whatever an earlier panic did. `call` catches the panics
+    /// inside it, so a poisoned lock can only come from a panic elsewhere,
+    /// and the slot still says whether there is a connection.
+    fn lock_slot(&self) -> MutexGuard<'_, Slot> {
+        self.slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Open the database and connect. Everything a connection needs is
+    /// done here, because every reopen comes through here too.
+    fn connect(&self, slot: &mut Slot) -> Result<(), turso::Error> {
+        self.rt.block_on(async {
+            let path = self.db_path.display().to_string();
+            let db = (self.builder)(&path).build().await?;
+            let mut conn: turso::Connection = db.connect()?;
+            use turso::transaction::TransactionBehavior;
+            conn.set_transaction_behavior(TransactionBehavior::Immediate);
+            // No PRAGMAs are set here: the engine's defaults are kept,
+            // journal mode included (it is WAL). Transactions run
+            // Immediate, which is what the envelope relies on.
+            *slot = Slot::Open(conn);
+            Ok(())
         })
+    }
+
+    /// Drop the connection: nothing more can be trusted from it. The
+    /// reason is kept for the reopen that follows.
+    fn spend(&self, slot: &mut Slot, reason: String) {
+        *slot = Slot::Closed;
+        *self.last_reopen.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason);
+    }
+
+    /// Drop the connection for the rollback turso still owes: nothing
+    /// clears that but a new one.
+    fn reopen(&self, slot: &mut Slot, owed: &turso::Error) {
+        self.spend(slot, format!("turso owes a rollback: {owed}"))
+    }
+
+    /// Make one call on a connection, opening the database first when
+    /// there is none. A call turso refuses at its entry is made once more
+    /// on a new connection (nothing of it had run, so once is still
+    /// once); any other refusal is the call's answer. A panic inside
+    /// turso is an answer too: the connection is dropped and the next
+    /// call opens the database again.
+    fn call<T>(&self, mut f: impl FnMut(&mut Slot) -> Result<T, Refusal>) -> Result<T, String> {
+        let mut slot = self.lock_slot();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // A closed slot opens here, and that counts as a reopen. An
+            // open that fails leaves it closed: the next call tries once
+            // more, so the port heals by itself when whatever kept the
+            // database from opening (a full disk, a lock) is gone.
+            let run = |slot: &mut Slot, f: &mut dyn FnMut(&mut Slot) -> Result<T, Refusal>| {
+                if matches!(*slot, Slot::Closed) {
+                    self.connect(slot)
+                        .map_err(|e| Refusal::Open(e.to_string()))?;
+                    self.reopens.fetch_add(1, Ordering::SeqCst);
+                }
+                f(slot)
+            };
+            match run(&mut slot, &mut f) {
+                Err(Refusal::Entry(e)) => {
+                    self.reopen(&mut slot, &e);
+                    run(&mut slot, &mut f).map_err(|again| match again {
+                        Refusal::Entry(again) => Refusal::Inside(format!(
+                            "{e}; a fresh connection refused the same way: {again}"
+                        )),
+                        Refusal::Open(open) => Refusal::Open(format!("{e}; and then: {open}")),
+                        other => other,
+                    })
+                }
+                other => other,
+            }
+        }));
+        match outcome {
+            Ok(Ok(out)) => Ok(out),
+            Ok(Err(refused)) => Err(refused.to_string()),
+            Err(payload) => {
+                let text = panic_text(payload.as_ref());
+                self.spend(&mut slot, format!("connection panicked: {text}"));
+                Err(format!(
+                    "the port connection panicked: {text}; it was dropped, the next call opens the database again"
+                ))
+            }
+        }
     }
 }
 
@@ -67,89 +257,171 @@ fn from_turso_value(v: turso::Value) -> PortValue {
     }
 }
 
-impl TursoPort {
-    /// Lock the connection. A poisoned mutex (a panic in a previous holder)
-    /// surfaces as an error instead of cascading a panic through the daemon.
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, turso::Connection>, String> {
-        self.conn
-            .lock()
-            .map_err(|_| "port connection lock poisoned".to_string())
-    }
-}
-
 impl DataPort for TursoPort {
     fn exec_tx(&self, stmts: &[Stmt]) -> Result<u64, String> {
-        let mut conn = self.lock_conn()?;
-        self.rt.block_on(async {
-            let tx = conn.transaction().await.map_err(|e| e.to_string())?;
-            let mut total = 0u64;
-            for (i, s) in stmts.iter().enumerate() {
-                let params = to_turso_params(&s.params)?;
-                match tx.execute(&s.sql, params).await {
-                    Ok(n) => total += n,
+        self.call(|slot| {
+            let Slot::Open(conn) = slot else {
+                unreachable!("call() opens the slot first")
+            };
+            // Set when the connection is to be dropped, with the reason.
+            let mut spent = None;
+            let out = self.rt.block_on(async {
+                let tx = match conn.transaction().await {
+                    Ok(tx) => tx,
                     Err(e) => {
-                        // roll back explicitly so the connection never holds
-                        // a dangling tx (turso defers it to the NEXT
-                        // transaction() call, which would silently swallow
-                        // a later commit)
-                        let _ = tx.rollback().await;
-                        return Err(format!(
-                            "statement {}/{} failed: {e}; sql: {}",
-                            i + 1,
-                            stmts.len(),
-                            crate::port::sql_head(&s.sql)
-                        ));
+                        if is_io_error(&e) {
+                            spent = Some(format!("begin failed: {e}"));
+                        }
+                        return Err(Refusal::at_entry(e));
+                    }
+                };
+                let mut total = 0u64;
+                for (i, s) in stmts.iter().enumerate() {
+                    let params = to_turso_params(&s.params).map_err(Refusal::Inside)?;
+                    match tx.execute(&s.sql, params).await {
+                        Ok(n) => total += n,
+                        Err(e) => {
+                            // Roll back explicitly, so the connection never
+                            // holds a transaction it forgot about. Turso ends
+                            // the transaction itself on an I/O error, which
+                            // makes this rollback fail: the connection is
+                            // spent then. It is spent after any I/O error,
+                            // a rollback that worked or not.
+                            let rolled_back = tx.rollback().await.is_ok();
+                            if !rolled_back || is_io_error(&e) {
+                                spent = Some(format!(
+                                    "statement {}/{} failed: {e}",
+                                    i + 1,
+                                    stmts.len()
+                                ));
+                            }
+                            return Err(Refusal::Inside(format!(
+                                "statement {}/{} failed: {e}; sql: {}",
+                                i + 1,
+                                stmts.len(),
+                                crate::port::sql_head(&s.sql)
+                            )));
+                        }
                     }
                 }
+                // A commit that fails leaves the connection owing a
+                // rollback (turso keeps the transaction marked open), so
+                // the connection is spent whatever the failure was. The
+                // engine settles whether the commit landed from the
+                // port's own watermark, read on the next connection.
+                match tx.commit().await {
+                    Ok(()) => Ok(total),
+                    Err(e) => {
+                        spent = Some(format!("commit failed: {e}"));
+                        Err(Refusal::Inside(e.to_string()))
+                    }
+                }
+            });
+            if let Some(reason) = spent {
+                self.spend(slot, reason);
             }
-            tx.commit().await.map_err(|e| e.to_string())?;
-            Ok(total)
+            out
         })
     }
 
     fn exec(&self, sql: &str) -> Result<u64, String> {
-        let conn = self.lock_conn()?;
-        self.rt
-            .block_on(async { conn.execute(sql, ()).await.map_err(|e| e.to_string()) })
+        self.call(|slot| {
+            let Slot::Open(conn) = slot else {
+                unreachable!("call() opens the slot first")
+            };
+            let mut spent = None;
+            let out = self.rt.block_on(async {
+                conn.execute(sql, ())
+                    .await
+                    .map_err(|e| Refusal::autocommit(e, &mut spent))
+            });
+            if let Some(reason) = spent {
+                self.spend(slot, format!("execute failed: {reason}"));
+            }
+            out
+        })
     }
 
     fn query(&self, sql: &str, params: &[PortValue]) -> Result<QueryOut, String> {
-        let conn = self.lock_conn()?;
-        self.rt.block_on(async {
-            let params = to_turso_params(params)?;
-            let mut rows = conn.query(sql, params).await.map_err(|e| e.to_string())?;
-            // Rows knows its columns from the prepared statement, so names
-            // are available even when the result set is empty.
-            let names = rows.column_names();
-            let mut out = Vec::new();
-            while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
-                let n = row.column_count();
-                let mut r = Vec::with_capacity(n);
-                for i in 0..n {
-                    r.push(from_turso_value(
-                        row.get_value(i).map_err(|e| e.to_string())?,
-                    ));
-                }
-                out.push(r);
+        self.call(|slot| {
+            let Slot::Open(conn) = slot else {
+                unreachable!("call() opens the slot first")
+            };
+            let mut spent = None;
+            let out = self.rt.block_on(async {
+                let params = to_turso_params(params).map_err(Refusal::Inside)?;
+                let mut rows = match conn.query(sql, params).await {
+                    Ok(rows) => rows,
+                    Err(e) => return Err(Refusal::autocommit(e, &mut spent)),
+                };
+                // Rows knows its columns from the prepared statement, so
+                // names are available even when the result set is empty.
+                let names = rows.column_names();
+                let mut out = Vec::new();
+                let stepped = loop {
+                    match rows.next().await {
+                        Ok(Some(row)) => {
+                            let n = row.column_count();
+                            let mut r = Vec::with_capacity(n);
+                            for i in 0..n {
+                                let v = row
+                                    .get_value(i)
+                                    .map_err(|e| Refusal::Inside(e.to_string()))?;
+                                r.push(from_turso_value(v));
+                            }
+                            out.push(r);
+                        }
+                        Ok(None) => break Ok(()),
+                        Err(e) => break Err(Refusal::autocommit(e, &mut spent)),
+                    }
+                };
+                stepped?;
+                Ok(QueryOut { names, rows: out })
+            });
+            if let Some(reason) = spent {
+                self.spend(slot, format!("query failed: {reason}"));
             }
-            Ok(QueryOut { names, rows: out })
+            out
         })
     }
 
     fn integrity_check(&self) -> Result<String, String> {
-        let conn = self.lock_conn()?;
-        self.rt.block_on(async {
-            let mut rows = conn
-                .query("PRAGMA integrity_check", ())
-                .await
-                .map_err(|e| e.to_string())?;
-            if let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
-                if let Ok(turso::Value::Text(s)) = row.get_value(0) {
-                    return Ok(s);
+        self.call(|slot| {
+            let Slot::Open(conn) = slot else {
+                unreachable!("call() opens the slot first")
+            };
+            let mut spent = None;
+            let out = self.rt.block_on(async {
+                let mut rows = match conn.query("PRAGMA integrity_check", ()).await {
+                    Ok(rows) => rows,
+                    Err(e) => return Err(Refusal::autocommit(e, &mut spent)),
+                };
+                match rows.next().await {
+                    Ok(Some(row)) => match row.get_value(0) {
+                        Ok(turso::Value::Text(s)) => Ok(s),
+                        Ok(_) => Ok::<String, Refusal>("unknown".into()),
+                        Err(e) => Err(Refusal::Inside(e.to_string())),
+                    },
+                    Ok(None) => Ok("unknown".into()),
+                    Err(e) => Err(Refusal::autocommit(e, &mut spent)),
                 }
+            });
+            if let Some(reason) = spent {
+                self.spend(slot, format!("integrity_check failed: {reason}"));
             }
-            Ok::<String, String>("unknown".into())
+            out
         })
+    }
+
+    fn reopens(&self) -> u64 {
+        self.reopens.load(Ordering::SeqCst)
+    }
+
+    fn last_reopen_reason(&self) -> Option<String> {
+        self.last_reopen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 }
 
@@ -1323,6 +1595,521 @@ mod tests {
         assert_eq!(mode(&dest), 0o700, "the backup dir");
         assert_eq!(mode(&dest.join("manifest.json")), 0o600, "the manifest");
         e.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The port with a connection it cannot use any more. The I/O failure is
+/// injected under turso (a wrapper around the platform I/O that refuses
+/// writes while a switch is set), so these run everywhere CI does; the
+/// real thing on a full filesystem is `disk_full` below.
+#[cfg(test)]
+mod heal_tests {
+    use super::{Refusal, Slot, TursoPort};
+    use crate::port::DataPort as _;
+    use crate::{Engine, EngineConfig, MutateRequest, Op, PortValue, SqlKind, Stmt};
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Arc;
+    use turso::core::io::FileSyncType;
+    use turso::core::{
+        io_error, Buffer, Clock, Completion, File, MonotonicInstant, OpenFlags, WallClockInstant,
+        IO,
+    };
+
+    /// What the disk does: nothing, refuse writes (full), or take
+    /// them but fail to sync (full, or the device gone).
+    const OK: u8 = 0;
+    const NO_WRITES: u8 = 1;
+    const NO_SYNC: u8 = 2;
+
+    /// The platform I/O, with a switch for what the disk refuses.
+    struct SwitchableIo {
+        inner: turso::core::PlatformIO,
+        fault: Arc<AtomicU8>,
+    }
+
+    impl Clock for SwitchableIo {
+        fn current_time_monotonic(&self) -> MonotonicInstant {
+            self.inner.current_time_monotonic()
+        }
+        fn current_time_wall_clock(&self) -> WallClockInstant {
+            self.inner.current_time_wall_clock()
+        }
+    }
+
+    impl IO for SwitchableIo {
+        fn open_file(
+            &self,
+            path: &str,
+            flags: OpenFlags,
+            direct: bool,
+        ) -> turso::core::Result<Arc<dyn File>> {
+            let inner = self.inner.open_file(path, flags, direct)?;
+            Ok(Arc::new(SwitchableFile {
+                inner,
+                fault: self.fault.clone(),
+            }))
+        }
+        fn remove_file(&self, path: &str) -> turso::core::Result<()> {
+            self.inner.remove_file(path)
+        }
+        fn supports_shared_wal_coordination(&self) -> bool {
+            self.inner.supports_shared_wal_coordination()
+        }
+    }
+
+    struct SwitchableFile {
+        inner: Arc<dyn File>,
+        fault: Arc<AtomicU8>,
+    }
+
+    impl SwitchableFile {
+        /// The shape the platform I/O gives a failed write: the error
+        /// right away, labelled with the operation.
+        fn refuse(&self, op: &'static str) -> turso::core::Result<Completion> {
+            Err(io_error(
+                std::io::Error::from(std::io::ErrorKind::StorageFull),
+                op,
+            ))
+        }
+    }
+
+    impl File for SwitchableFile {
+        fn lock_file(&self, exclusive: bool) -> turso::core::Result<()> {
+            self.inner.lock_file(exclusive)
+        }
+        fn unlock_file(&self) -> turso::core::Result<()> {
+            self.inner.unlock_file()
+        }
+        fn pread(&self, pos: u64, c: Completion) -> turso::core::Result<Completion> {
+            self.inner.pread(pos, c)
+        }
+        fn pwrite(
+            &self,
+            pos: u64,
+            buffer: Arc<Buffer>,
+            c: Completion,
+        ) -> turso::core::Result<Completion> {
+            if self.fault.load(Ordering::SeqCst) == NO_WRITES {
+                return self.refuse("pwrite");
+            }
+            self.inner.pwrite(pos, buffer, c)
+        }
+        fn pwritev(
+            &self,
+            pos: u64,
+            buffers: Vec<Arc<Buffer>>,
+            c: Completion,
+        ) -> turso::core::Result<Completion> {
+            if self.fault.load(Ordering::SeqCst) == NO_WRITES {
+                return self.refuse("pwritev");
+            }
+            self.inner.pwritev(pos, buffers, c)
+        }
+        fn sync(&self, c: Completion, sync_type: FileSyncType) -> turso::core::Result<Completion> {
+            if self.fault.load(Ordering::SeqCst) != OK {
+                return self.refuse("sync");
+            }
+            self.inner.sync(c, sync_type)
+        }
+        fn size(&self) -> turso::core::Result<u64> {
+            self.inner.size()
+        }
+        fn truncate(&self, len: u64, c: Completion) -> turso::core::Result<Completion> {
+            self.inner.truncate(len, c)
+        }
+    }
+
+    /// A database whose disk does what `fault` says.
+    fn engine_on_a_disk_that_can_fail(name: &str) -> (std::path::PathBuf, Engine, Arc<AtomicU8>) {
+        let dir = std::env::temp_dir().join(format!("mdrv-db-{name}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let fault = Arc::new(AtomicU8::new(OK));
+        let switch = fault.clone();
+        let port = TursoPort::open_with(
+            dir.join("app.db"),
+            Box::new(move |path| {
+                let io = SwitchableIo {
+                    inner: turso::core::PlatformIO::new().expect("the platform I/O"),
+                    fault: switch.clone(),
+                };
+                turso::Builder::new_local(path).with_io_impl(Arc::new(io))
+            }),
+        )
+        .expect("open port");
+        let e =
+            Engine::open(&dir, name, Box::new(port), EngineConfig::default()).expect("open engine");
+        e.bootstrap(&["CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)".into()])
+            .expect("bootstrap");
+        (dir, e, fault)
+    }
+
+    fn upsert(id: i64) -> MutateRequest {
+        MutateRequest {
+            actor: "test".into(),
+            ops: vec![Op::Sql {
+                kind: SqlKind::Upsert,
+                table: "t".into(),
+                pk_col: "id".into(),
+                columns: vec!["id".into(), "v".into()],
+                values: vec![PortValue::Int(id), PortValue::Text("x".into())],
+                pk: PortValue::Int(id),
+            }],
+            idem_key: None,
+            response: None,
+        }
+    }
+
+    fn ids(e: &Engine) -> Vec<i64> {
+        e.query("SELECT id FROM t ORDER BY id", vec![])
+            .expect("query")
+            .as_array()
+            .expect("an array of rows")
+            .iter()
+            .map(|r| r["id"].as_i64().expect("integer id"))
+            .collect()
+    }
+
+    /// Leave on the connection what an I/O error inside a transaction
+    /// leaves: a transaction turso already ended, so its rollback fails.
+    fn poison(port: &TursoPort) {
+        let mut slot = port.lock_slot();
+        let Slot::Open(conn) = &mut *slot else {
+            unreachable!("the port has a connection")
+        };
+        port.rt.block_on(async {
+            let tx = conn.transaction().await.expect("begin");
+            tx.execute("ROLLBACK", ())
+                .await
+                .expect("the transaction ends");
+            drop(tx);
+        });
+    }
+
+    #[test]
+    fn io_errors_spend_the_connection_and_the_port_heals() {
+        let (dir, mut e, fail_writes) = engine_on_a_disk_that_can_fail("io-heals");
+        e.execute(upsert(1))
+            .expect("the write before the disk fills");
+        assert_eq!(e.status()["port_reopens"], 0);
+        assert!(e.status()["port_last_reopen"].is_null());
+
+        fail_writes.store(NO_WRITES, Ordering::SeqCst);
+        let first = e
+            .execute(upsert(2))
+            .expect_err("a write on a full disk is refused");
+        let msg = first.to_string();
+        assert!(
+            msg.contains("I/O error"),
+            "the refusal names the I/O error: {msg}"
+        );
+        // the engine read the port's watermark on a fresh connection
+        assert_eq!(e.port.reopens(), 1);
+        let status = e.status();
+        assert_eq!(status["port_reopens"], 1);
+        let reason = status["port_last_reopen"].as_str().expect("a reason");
+        assert!(reason.contains("I/O error"), "{reason}");
+
+        // reads work while the disk stays full, and the next write is
+        // refused with the same plain words, not with a stuck connection
+        assert_eq!(
+            e.query("SELECT count(*) FROM t", vec![])
+                .expect("a read")
+                .as_array()
+                .map(|a| a.len()),
+            Some(1)
+        );
+        let second = e.execute(upsert(3)).expect_err("refused again");
+        let msg = second.to_string();
+        assert!(msg.contains("I/O error"), "{msg}");
+        assert_eq!(e.port.reopens(), 2);
+        assert_eq!(e.port.integrity_check().expect("integrity_check"), "ok");
+
+        fail_writes.store(OK, Ordering::SeqCst);
+        let out = e
+            .execute(upsert(4))
+            .expect("the write lands once there is room");
+        assert_eq!(out.lsn, 4);
+        assert_eq!(ids(&e), [1, 4]);
+
+        let report = e.report_export(0, 100).expect("report");
+        let reopened = report
+            .iter()
+            .filter(|x| x["event"] == "port.reopen")
+            .collect::<Vec<_>>();
+        assert!(
+            !reopened.is_empty(),
+            "the report has a port.reopen entry: {report:?}"
+        );
+        assert!(reopened[0]["data"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("I/O error"));
+
+        // nothing replayed, nothing twice: the refused entries are aborted
+        e.close().expect("close");
+        drop(e);
+        let port = TursoPort::open(dir.join("app.db")).expect("reopen port");
+        let e2 = Engine::open(&dir, "io-heals", Box::new(port), EngineConfig::default())
+            .expect("open engine");
+        assert_eq!(ids(&e2), [1, 4]);
+        let rec = e2.recovery_report().expect("recovery report");
+        assert_eq!((rec.applied_before, rec.replayed), (4, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_connection_that_owes_a_rollback_is_replaced_and_the_call_made_once() {
+        let dir = std::env::temp_dir().join(format!("mdrv-db-owed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let port = TursoPort::open(dir.join("app.db")).expect("open port");
+        port.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+            .expect("ddl");
+        let insert = |id: i64| Stmt {
+            sql: "INSERT INTO t VALUES (?, 'x')".into(),
+            params: vec![PortValue::Int(id)],
+        };
+        let count = |port: &TursoPort| {
+            let out = port.query("SELECT count(*) FROM t", &[]).expect("query");
+            out.rows[0][0].clone()
+        };
+
+        poison(&port);
+        assert_eq!(port.reopens(), 0);
+        // a transaction: refused at its entry, made once on a new connection
+        port.exec_tx(&[insert(1)])
+            .expect("the call is made on a new connection");
+        assert_eq!(port.reopens(), 1);
+        assert!(port
+            .last_reopen_reason()
+            .unwrap()
+            .contains("no transaction is active"));
+        // a read: the same
+        poison(&port);
+        assert_eq!(count(&port), PortValue::Int(1));
+        assert_eq!(port.reopens(), 2);
+        // an autocommit statement: the same
+        poison(&port);
+        port.exec("INSERT INTO t VALUES (2, 'x')").expect("exec");
+        assert_eq!(port.reopens(), 3);
+        assert_eq!(count(&port), PortValue::Int(2));
+        assert_eq!(port.integrity_check().expect("integrity_check"), "ok");
+
+        // a panic inside a call: answered, the connection dropped, the
+        // reason kept, and the next call opens the database again
+        let boom = port.call(|_| -> Result<(), Refusal> { panic!("boom") });
+        let msg = boom.expect_err("a panic is an answer");
+        assert!(msg.contains("panicked: boom"), "{msg}");
+        assert!(matches!(*port.lock_slot(), Slot::Closed));
+        assert_eq!(port.reopens(), 3, "nothing was opened yet");
+        assert_eq!(
+            port.last_reopen_reason().as_deref(),
+            Some("connection panicked: boom")
+        );
+        assert_eq!(count(&port), PortValue::Int(2));
+        assert_eq!(port.reopens(), 4);
+
+        // when the database will not open, the answer names both
+        poison(&port);
+        std::fs::rename(dir.join("app.db"), dir.join("away.db")).expect("move the database");
+        std::fs::create_dir(dir.join("app.db")).expect("a directory where the database was");
+        let msg = match port.query("SELECT count(*) FROM t", &[]) {
+            Ok(_) => panic!("a query on a database that will not open must fail"),
+            Err(e) => e,
+        };
+        assert!(msg.contains("no transaction is active"), "{msg}");
+        assert!(msg.contains("opening the database again failed"), "{msg}");
+        assert_eq!(port.reopens(), 4, "a failed open is not a reopen");
+        // and the port heals by itself once the database is back
+        std::fs::remove_dir(dir.join("app.db")).expect("remove the directory");
+        std::fs::rename(dir.join("away.db"), dir.join("app.db")).expect("move the database back");
+        assert_eq!(count(&port), PortValue::Int(2));
+        assert_eq!(port.reopens(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A commit can fail after it is durable: turso checkpoints once the
+    /// commit is in the WAL and reports that failure. The port has the
+    /// entry then, so the journal keeps it too instead of marking it
+    /// aborted with the port one entry ahead.
+    #[test]
+    fn a_commit_that_reported_failure_but_landed_is_kept() {
+        let (dir, mut e, fault) = engine_on_a_disk_that_can_fail("sync-fails");
+        e.execute(upsert(1))
+            .expect("the write before the disk fails");
+        fault.store(NO_SYNC, Ordering::SeqCst);
+        let out = e
+            .execute(upsert(2))
+            .expect("a commit that landed is a write that happened");
+        assert_eq!(out.lsn, 2);
+        assert_eq!(
+            out.rows_changed, 0,
+            "the port did not say how many rows it changed"
+        );
+        let status = e.status();
+        assert_eq!(status["applied_lsn"], 2);
+        assert_eq!(status["port_reopens"], 1);
+        let reason = status["port_last_reopen"].as_str().expect("a reason");
+        assert!(reason.contains("commit failed"), "{reason}");
+        assert_eq!(ids(&e), [1, 2]);
+
+        fault.store(OK, Ordering::SeqCst);
+        let out = e.execute(upsert(3)).expect("the next write lands");
+        assert_eq!(out.lsn, 3);
+        let report = e.report_export(0, 100).expect("report");
+        let landed = report
+            .iter()
+            .find(|x| x["event"] == "port.commit.landed")
+            .expect("the report says the commit landed");
+        assert_eq!(landed["data"]["lsn"], 2);
+        assert_eq!(landed["level"], 2);
+
+        // the journal agrees with the port: nothing to replay, nothing lost
+        e.close().expect("close");
+        drop(e);
+        let port = TursoPort::open(dir.join("app.db")).expect("reopen port");
+        let e2 = Engine::open(&dir, "sync-fails", Box::new(port), EngineConfig::default())
+            .expect("open engine");
+        assert_eq!(ids(&e2), [1, 2, 3]);
+        let rec = e2.recovery_report().expect("recovery report");
+        assert_eq!((rec.applied_before, rec.replayed), (3, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The disk-full case on a filesystem that really runs out of space. It
+/// needs a directory on a tiny filesystem, named by
+/// `MDRV_DB_TEST_DISK_FULL_DIR`. A user namespace makes one without root:
+///
+/// ```sh
+/// unshare -Urm sh -c 'mkdir -p /tmp/mdrv-db-full && mount -t tmpfs -o size=4M tmpfs /tmp/mdrv-db-full &&
+///   MDRV_DB_TEST_DISK_FULL_DIR=/tmp/mdrv-db-full cargo test -p mdrv-db --features turso disk_full -- --ignored --nocapture'
+/// ```
+#[cfg(all(test, unix))]
+mod disk_full {
+    use super::TursoPort;
+    use crate::{Engine, EngineConfig, MutateRequest, Op, PortValue, SqlKind};
+
+    fn upsert(id: i64) -> MutateRequest {
+        MutateRequest {
+            actor: "test".into(),
+            ops: vec![Op::Sql {
+                kind: SqlKind::Upsert,
+                table: "t".into(),
+                pk_col: "id".into(),
+                columns: vec!["id".into(), "v".into()],
+                values: vec![PortValue::Int(id), PortValue::Text("x".into())],
+                pk: PortValue::Int(id),
+            }],
+            idem_key: None,
+            response: None,
+        }
+    }
+
+    fn open(dir: &std::path::Path, name: &str) -> Engine {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        let port = TursoPort::open(dir.join("app.db")).expect("open port");
+        let e =
+            Engine::open(dir, name, Box::new(port), EngineConfig::default()).expect("open engine");
+        e.bootstrap(&[
+            "CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)".into(),
+        ])
+        .expect("bootstrap");
+        e
+    }
+
+    /// Write zeros into a file on `fs_root` until the filesystem refuses.
+    /// The file stays open: dropping it is what gives the space back.
+    fn fill(fs_root: &std::path::Path) -> (std::fs::File, std::io::ErrorKind) {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(fs_root.join("filler")).expect("create the filler");
+        let block = vec![0u8; 64 * 1024];
+        loop {
+            if let Err(e) = f.write_all(&block) {
+                return (f, e.kind());
+            }
+        }
+    }
+
+    fn ids(e: &Engine) -> Result<Vec<i64>, String> {
+        e.query("SELECT id FROM t ORDER BY id", vec![])
+            .map(|rows| {
+                rows.as_array()
+                    .expect("an array of rows")
+                    .iter()
+                    .map(|r| r["id"].as_i64().expect("integer id"))
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    #[ignore = "needs MDRV_DB_TEST_DISK_FULL_DIR on a filesystem that can run out of space"]
+    fn a_full_disk_refuses_writes_and_the_port_recovers() {
+        let root = std::path::PathBuf::from(
+            std::env::var("MDRV_DB_TEST_DISK_FULL_DIR").expect("set MDRV_DB_TEST_DISK_FULL_DIR"),
+        );
+        let dir = root.join("db");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = open(&dir, "disk-full");
+        e.execute(upsert(1))
+            .expect("the write before the disk fills");
+
+        let (filler, kind) = fill(&root);
+        eprintln!("the filesystem is full: the filler was refused with {kind:?}");
+        let t = std::time::Instant::now();
+        let first = e.execute(upsert(2)).map(|o| o.lsn);
+        eprintln!("write 2 on a full disk: {first:?} after {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let read = e
+            .query("SELECT count(*) FROM t", vec![])
+            .map(|r| r.as_array().map(|a| a.len()));
+        eprintln!("a read on a full disk: {read:?} after {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let second = e.execute(upsert(3)).map(|o| o.lsn);
+        eprintln!("write 3 on a full disk: {second:?} after {:?}", t.elapsed());
+        let full_status = e.status();
+
+        drop(filler);
+        std::fs::remove_file(root.join("filler")).expect("remove the filler");
+        let t = std::time::Instant::now();
+        let third = e.execute(upsert(4)).map(|o| o.lsn);
+        eprintln!("write 4 with room again: {third:?} after {:?}", t.elapsed());
+        let rows = ids(&e);
+        let report = e.report_export(0, 100).expect("report");
+        for entry in &report {
+            eprintln!(
+                "report: {} {} {}",
+                entry["level"], entry["event"], entry["data"]
+            );
+        }
+        eprintln!("status while full: {full_status}");
+        eprintln!("status after: {}", e.status());
+        e.close().expect("close");
+        drop(e);
+
+        let e2 = open(&dir, "disk-full");
+        let rows_after_reopen = ids(&e2);
+        let recovery = e2.recovery_report().map(|r| (r.applied_before, r.replayed));
+        eprintln!("after a reopen: rows {rows_after_reopen:?}, recovery (applied_before, replayed) {recovery:?}");
+
+        let msg = |r: &Result<u64, crate::MdrvDbError>| r.as_ref().err().map(|e| e.to_string());
+        assert!(first.is_err(), "write 2 must be refused, got {first:?}");
+        for (n, m) in [("2", msg(&first)), ("3", msg(&second))] {
+            let m = m.expect("refused");
+            assert!(
+                m.contains("I/O error"),
+                "write {n}: the refusal must name the I/O error: {m}"
+            );
+            assert!(!m.contains("no transaction is active"), "write {n}: {m}");
+        }
+        assert_eq!(read.expect("a read works while the disk is full"), Some(1));
+        assert_eq!(third.expect("the write lands once there is room"), 4);
+        assert_eq!(rows.expect("rows"), [1, 4]);
+        assert_eq!(rows_after_reopen.expect("rows after the reopen"), [1, 4]);
+        assert_eq!(recovery, Some((4, 0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

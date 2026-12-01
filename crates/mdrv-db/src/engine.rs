@@ -13,7 +13,7 @@ use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -122,6 +122,10 @@ pub struct Engine {
     pub(crate) report_seq: AtomicU64,
     idem_sweeps: AtomicU64,
     upload_seq: AtomicU64,
+    /// The port's reopen count as this engine last saw it, and when it
+    /// last wrote a `port.reopen` entry (`note_port_reopens`).
+    port_reopens_seen: AtomicU64,
+    port_reopen_ts: AtomicI64,
     /// Serializes the journal -> apply -> mark pipeline. `execute` takes
     /// `&self`, so cross-thread callers would otherwise race the
     /// read-modify-use LSN allocation into duplicate WAL keys.
@@ -139,6 +143,9 @@ const META_IDEM_INDEX: &str = "idem_indexed";
 // idempotency-cache records older than this are pruneable garbage (weak delete)
 const IDEM_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const IDEM_SWEEP_MASK: u64 = 255; // every 256 executes
+/// A disk that stays full reopens the port behind every refused write;
+/// the report gets the first and then one entry per this many ms.
+const PORT_REOPEN_REPORT_EVERY_MS: i64 = 60_000;
 /// Deletions per sweep: twice what 256 executes can add, so the sweep always
 /// out-runs arrivals whatever the keys look like.
 const IDEM_SWEEP_BUDGET: usize = 512;
@@ -271,6 +278,8 @@ impl Engine {
             report_seq: AtomicU64::new(0),
             idem_sweeps: AtomicU64::new(0),
             upload_seq: AtomicU64::new(0),
+            port_reopens_seen: AtomicU64::new(0),
+            port_reopen_ts: AtomicI64::new(0),
             write_mu: std::sync::Mutex::new(()),
             open: true,
             recovery: std::sync::OnceLock::new(),
@@ -312,6 +321,8 @@ impl Engine {
             .write_mu
             .lock()
             .map_err(|_| MdrvDbError::Usage("engine write lock poisoned".into()))?;
+
+        self.note_port_reopens();
 
         // idempotency replay. Only a Completed record inside its TTL is
         // replayed. Anything else (Aborted, a failed attempt still marked
@@ -422,8 +433,36 @@ impl Engine {
         }
         crate::fault::abort_if(crate::fault::Point::AfterPersist);
 
-        // 3. apply (single port transaction; watermark bumps inside it)
-        match self.apply(&entry) {
+        // 3. apply (single port transaction; watermark bumps inside it).
+        // A port transaction that reports failure can still be in the
+        // database: `commit_landed` reads the port's watermark and says.
+        let applied = match self.apply(&entry) {
+            Ok(rows) => Ok(rows),
+            Err(e) => match self.commit_landed(&entry, &e) {
+                Ok(true) => {
+                    let _ = self.report(
+                        2,
+                        "port.commit.landed",
+                        Some(json!({ "lsn": lsn, "error": e.to_string() })),
+                    );
+                    Ok(0)
+                }
+                Ok(false) => Err(e),
+                Err(unreadable) => {
+                    let _ = self.report(
+                        3,
+                        "port.watermark.unreadable",
+                        Some(json!({
+                            "lsn": lsn,
+                            "error": e.to_string(),
+                            "watermark": unreadable.to_string(),
+                        })),
+                    );
+                    Err(e)
+                }
+            },
+        };
+        match applied {
             Ok(rows) => {
                 // 4. promote blobs (post-commit). A missing copy means the
                 // content vanished between the stage check and here (only
@@ -537,6 +576,52 @@ impl Engine {
         });
         let n = self.port.exec_tx(&stmts).map_err(MdrvDbError::Port)?;
         Ok(n)
+    }
+
+    /// Whether a port transaction that reported failure is in the
+    /// database anyway. A commit can fail after it is durable (turso
+    /// checkpoints once the commit is on disk, and an abort there comes
+    /// back as a failed commit). The port has reopened by then, so its
+    /// watermark is readable and settles it: the entry's own LSN there
+    /// means it landed. `Ok(false)` when it did not; `Err` when the
+    /// watermark cannot be read.
+    fn commit_landed(&self, entry: &TxEntry, e: &MdrvDbError) -> Result<bool, MdrvDbError> {
+        if !matches!(e, MdrvDbError::Port(_)) {
+            return Ok(false);
+        }
+        Ok(read_applied(&*self.port)? == entry.lsn)
+    }
+
+    /// A report entry for a port that reopened the database since this
+    /// was last looked: the first reopen, then at most one entry per
+    /// `PORT_REOPEN_REPORT_EVERY_MS`. `status` always has the count and
+    /// the latest reason. Best effort: on the full disk that usually
+    /// causes the reopens the report cannot be written either.
+    fn note_port_reopens(&self) {
+        let reopens = self.port.reopens();
+        if reopens == self.port_reopens_seen.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = now_ms();
+        let last = self.port_reopen_ts.load(Ordering::Relaxed);
+        // The swap makes the limit hold under concurrency too (reads do
+        // not take the write lock): one caller wins the window.
+        let won = now - last >= PORT_REOPEN_REPORT_EVERY_MS
+            && self
+                .port_reopen_ts
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok();
+        if won {
+            let _ = self.report(
+                2,
+                "port.reopen",
+                Some(json!({
+                    "reopens": reopens,
+                    "reason": self.port.last_reopen_reason(),
+                })),
+            );
+        }
+        self.port_reopens_seen.store(reopens, Ordering::Relaxed);
     }
 
     /// A journaled BlobPut whose content is nowhere on disk (neither a
@@ -665,6 +750,10 @@ impl Engine {
         params: Vec<PortValue>,
     ) -> Result<serde_json::Value, MdrvDbError> {
         crate::querygate::check(sql).map_err(MdrvDbError::Usage)?;
+        // The report entry for a reopen is written from reads too: on a
+        // disk that stays full no write succeeds, and the first call
+        // after a refused write is often a read.
+        self.note_port_reopens();
         let out = self.port.query(sql, &params).map_err(MdrvDbError::Port)?;
         // Named-row objects: {col: value}. Zero rows => zero objects
         // (names are unknowable then; callers treat [] as "no rows").
@@ -1148,6 +1237,8 @@ impl Engine {
             "entry_schema": ENTRY_SCHEMA,
             "wal_disk_space": self.wal.disk_space(),
             "fsync_each_write": self.cfg.fsync_each_write,
+            "port_reopens": self.port.reopens(),
+            "port_last_reopen": self.port.last_reopen_reason(),
             "root": self.root.display().to_string(),
         })
     }

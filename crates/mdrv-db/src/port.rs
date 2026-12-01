@@ -24,6 +24,19 @@ pub trait DataPort: Send + Sync {
     fn query(&self, sql: &str, params: &[PortValue]) -> Result<QueryOut, String>;
     /// Engine integrity opinion ("ok" or diagnostics).
     fn integrity_check(&self) -> Result<String, String>;
+
+    /// How many times the port dropped its connection and opened the
+    /// database again since it was created. A port that keeps one
+    /// connection for good answers 0.
+    fn reopens(&self) -> u64 {
+        0
+    }
+
+    /// Why the last reopen happened, in the port's words (the error that
+    /// made it drop the connection). `None` when there was none.
+    fn last_reopen_reason(&self) -> Option<String> {
+        None
+    }
 }
 
 pub struct Stmt {
